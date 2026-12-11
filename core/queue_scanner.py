@@ -87,21 +87,86 @@ def title_from_filename(filename: str) -> str:
     return (collapsed or "Untitled Short")[:100]
 
 
+EN_CHANNELS = frozenset({
+    "ichikiwier_global",
+    "ichikiwier_universe",
+    "ichikiwier_mind",
+    "ichikiwier_tech_global",
+    "ichikiwier_sports_en",
+})
+ID_CHANNELS = frozenset({
+    "ichikiwier_id",
+    "ichikiwier_tech",
+    "ichikiwier_sport",
+    "ichikiwier_bijaksana",
+    "ichikiwier_viral",
+})
+CHANNEL_HASHTAGS = {
+    "ichikiwier_global": ["shorts", "gaming", "gameplay", "highlights"],
+    "ichikiwier_universe": ["shorts", "viral", "story", "trending"],
+    "ichikiwier_mind": ["shorts", "podcast", "mindset", "motivation"],
+    "ichikiwier_tech_global": ["shorts", "tech", "technology", "gadgets"],
+    "ichikiwier_sports_en": ["shorts", "sports", "highlights", "athlete"],
+    "ichikiwier_id": ["shorts", "gaming", "gameplay", "seru"],
+    "ichikiwier_tech": ["shorts", "teknologi", "gadget", "review"],
+    "ichikiwier_sport": ["shorts", "olahraga", "highlight", "pertandingan"],
+    "ichikiwier_bijaksana": ["shorts", "podcast", "motivasi", "wawasan"],
+    "ichikiwier_viral": ["shorts", "viral", "fyp", "trending"],
+}
+
+
+def channel_language(channel_id: str) -> str:
+    cid = (channel_id or "").strip().lower()
+    if cid in EN_CHANNELS:
+        return "en"
+    if cid in ID_CHANNELS:
+        return "id"
+    return "id"
+
+
+def default_hashtags(channel: ChannelConfig) -> list[str]:
+    configured = [str(tag).strip().lstrip("#") for tag in (channel.default_tags or []) if str(tag).strip()]
+    if configured and configured != ["shorts"]:
+        return configured[:30]
+    language = channel_language(channel.id)
+    tags = CHANNEL_HASHTAGS.get(channel.id)
+    if tags:
+        return list(tags)
+    if language == "en":
+        return ["shorts", "podcast", "viral"]
+    return ["shorts", "viral", "fyp"]
+
+
+def generated_description(title: str, channel: ChannelConfig, tags: list[str]) -> str:
+    """CTA and hashtags follow the channel. Used only when a clip has no description yet."""
+    language = channel_language(channel.id)
+    hook = (title or "").strip() or ("Short" if language == "en" else "Video singkat")
+    cta = "Watch the full video on YouTube." if language == "en" else "Lihat video lengkapnya di YouTube."
+    hashes = " ".join(f"#{tag.lstrip('#')}" for tag in tags if str(tag).strip())
+    parts = [hook, cta]
+    if hashes:
+        parts.append(hashes)
+    return "\n\n".join(parts)[:5000]
+
+
 def coerce_metadata(raw: dict[str, Any] | None, *, filename: str, channel: ChannelConfig) -> dict[str, Any]:
     source = raw or {}
     title = _clean_stem(str(source.get("title") or "")) or title_from_filename(filename)
-    description = str(source.get("description") or "")
     privacy = str(source.get("privacy") or channel.default_privacy or "public").strip().lower()
     if privacy not in PRIVACY_VALUES:
         privacy = "public"
-    tags = source.get("tags")
-    if not isinstance(tags, list) or not [item for item in tags if str(item).strip()]:
-        tags = list(channel.default_tags)
+    provided = source.get("tags")
     clean_tags = []
-    for tag in tags:
-        item = str(tag).strip()
-        if item and item not in clean_tags:
-            clean_tags.append(item)
+    if isinstance(provided, list):
+        for tag in provided:
+            item = str(tag).strip().lstrip("#")
+            if item and item not in clean_tags:
+                clean_tags.append(item)
+    if not clean_tags or [item.lower() for item in clean_tags] == ["shorts"]:
+        clean_tags = default_hashtags(channel)
+    description = str(source.get("description") or "").strip()
+    if not description:
+        description = generated_description(title, channel, clean_tags)
     return {
         "title": title[:100],
         "description": description[:5000],
@@ -193,6 +258,14 @@ class QueueScanner:
                 if current_hits[key] < self.settings.scan_stable_passes:
                     logger.debug("Waiting for a stable file size: {}", video_path.name)
                     continue
+                renamed = self._rename_clean(video_path)
+                if renamed != video_path:
+                    current_sizes.pop(key, None)
+                    current_hits.pop(key, None)
+                    video_path = renamed
+                    key = str(video_path.resolve())
+                    current_sizes[key] = size
+                    current_hits[key] = self.settings.scan_stable_passes
                 if await self._upsert(video_path, channel, size):
                     added += 1
         self._sizes = current_sizes
@@ -286,6 +359,35 @@ class QueueScanner:
             raise
         logger.info("Ingested {} into queue/{}", filename, channel.id)
         return {"status": "queued", "channel_id": channel.id, "filename": filename, "id": video_id}
+
+    def _rename_clean(self, path: Path) -> Path:
+        """Give a stable queue file a readable name before it is registered or uploaded."""
+        clean_name = _safe_upload_name(path.name)
+        if clean_name == path.name:
+            return path
+        resolved = str(path.resolve())
+        existing = self.db.get_by_filepath(resolved)
+        if existing and existing["status"] not in {"queued", "failed"}:
+            return path
+        dest_name = _unique_mp4_name(path.parent, clean_name)
+        dest = path.parent / dest_name
+        if dest.resolve() == path.resolve() or not is_inside(dest, path.parent):
+            return path
+        sidecar = path.with_suffix(".json")
+        try:
+            os.replace(path, dest)
+        except OSError:
+            logger.exception("Could not rename {} to a clean filename", path.name)
+            return path
+        if sidecar.is_file():
+            try:
+                os.replace(sidecar, dest.with_suffix(".json"))
+            except OSError:
+                logger.exception("Renamed {} but not its sidecar", path.name)
+        if existing:
+            self.db.relocate_file(existing["id"], filename=dest.name, filepath=str(dest.resolve()))
+        logger.info("Cleaned filename {} -> {}", path.name, dest.name)
+        return dest
 
     async def _upsert(self, video_path: Path, channel: ChannelConfig, size: int) -> bool:
         metadata = await self._metadata_for(video_path, channel)

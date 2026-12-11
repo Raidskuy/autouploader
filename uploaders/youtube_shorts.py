@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import gc
+import json
 import platform
 import re
 import time
@@ -14,7 +15,12 @@ from loguru import logger
 
 from core.config import ChannelConfig, Settings, get_settings, is_inside
 from core.database import parse_tags
-from core.queue_scanner import coerce_metadata, read_sidecar
+from core.queue_scanner import (
+    _clean_stem,
+    coerce_metadata,
+    generated_description,
+    read_sidecar,
+)
 from uploaders.base import (
     WEBDRIVER_INIT_SCRIPT,
     BaseUploader,
@@ -62,6 +68,7 @@ class YouTubeShortsUploader(BaseUploader):
             )
             context.set_default_timeout(60_000)
             await context.add_init_script(WEBDRIVER_INIT_SCRIPT)
+            await _apply_portable_session(context, profile_dir)
             page = context.pages[0] if context.pages else await context.new_page()
             for extra in list(context.pages)[1:]:
                 await extra.close()
@@ -149,12 +156,18 @@ class YouTubeShortsUploader(BaseUploader):
     async def _metadata(self, path: Path, video: dict, channel: ChannelConfig) -> dict:
         _state, sidecar = await read_sidecar(path.with_suffix(".json"))
         merged = coerce_metadata(sidecar, filename=video["filename"], channel=channel)
-        merged["title"] = (video.get("title") or merged["title"])[:100]
-        merged["description"] = (video.get("description") or merged["description"] or "")[:5000]
+        merged["title"] = (
+            _clean_stem(str(video.get("title") or merged["title"] or path.name)) or merged["title"]
+        )[:100]
+        description = str(video.get("description") or merged["description"] or "").strip()
+        if not description:
+            description = generated_description(merged["title"], channel, merged["tags"])
+        merged["description"] = description[:5000]
         merged["privacy"] = video.get("privacy") or merged["privacy"]
         tags = parse_tags(video.get("tags_json"))
-        if tags:
-            merged["tags"] = tags
+        bare = [item.lstrip("#").strip() for item in tags if item.strip()]
+        if bare and [item.lower() for item in bare] != ["shorts"]:
+            merged["tags"] = bare
         merged["tags"] = _limit_tags(merged["tags"])
         if merged["privacy"] not in VISIBILITY:
             merged["privacy"] = "public"
@@ -166,7 +179,8 @@ class YouTubeShortsUploader(BaseUploader):
             raise SessionExpiredError(
                 f"YouTube session expired for channel {channel.id}. "
                 f"On Windows run `python scripts/login_profile.py --channel {channel.id}`, "
-                f"then copy profiles/{channel.id} to the Pi. The scheduler will keep running."
+                f"then copy profiles/{channel.id}, including storage_state.json, to the Pi. "
+                f"The scheduler will keep running."
             )
 
     async def _open_upload_dialog(self, page) -> bool:
@@ -324,6 +338,93 @@ class YouTubeShortsUploader(BaseUploader):
             logger.error("Saved the failed upload screen to {}", target)
         except Exception:
             logger.debug("Could not save an upload error screenshot")
+
+
+async def _apply_portable_session(context, profile_dir: Path) -> None:
+    """Load cookies exported on Windows. Linux cannot decrypt Chrome's DPAPI cookie DB."""
+    if platform.system() != "Linux":
+        return
+    state_path = profile_dir / "storage_state.json"
+    if not state_path.is_file():
+        logger.warning("No storage_state.json in {}. A Windows Chrome profile will look signed out.", profile_dir)
+        return
+    try:
+        state = json.loads(state_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        logger.warning("Could not read {}: {}", state_path, exc)
+        return
+    if not isinstance(state, dict):
+        return
+    cookies = [_playwright_cookie(item) for item in state.get("cookies") or [] if isinstance(item, dict)]
+    cookies = [item for item in cookies if item]
+    if cookies:
+        try:
+            await context.add_cookies(cookies)
+            logger.info("Injected {} decrypted cookies from {}", len(cookies), state_path.name)
+        except Exception as exc:
+            logger.warning("Could not inject cookies from {}: {}", state_path.name, exc)
+    origins = [item for item in state.get("origins") or [] if isinstance(item, dict)]
+    script = _local_storage_script(origins)
+    if script:
+        await context.add_init_script(script)
+
+
+def _playwright_cookie(raw: dict) -> dict | None:
+    name = str(raw.get("name") or "").strip()
+    if not name:
+        return None
+    cookie: dict = {"name": name, "value": str(raw.get("value") or "")}
+    domain = str(raw.get("domain") or "").strip()
+    url = str(raw.get("url") or "").strip()
+    if domain:
+        cookie["domain"] = domain
+        cookie["path"] = str(raw.get("path") or "/")
+    elif url:
+        cookie["url"] = url
+    else:
+        return None
+    expires = raw.get("expires")
+    if expires not in (None, -1):
+        try:
+            cookie["expires"] = float(expires)
+        except (TypeError, ValueError):
+            pass
+    if "httpOnly" in raw:
+        cookie["httpOnly"] = bool(raw["httpOnly"])
+    if "secure" in raw:
+        cookie["secure"] = bool(raw["secure"])
+    same = raw.get("sameSite")
+    if same in {"Strict", "Lax", "None"}:
+        cookie["sameSite"] = same
+        if same == "None":
+            cookie["secure"] = True
+    return cookie
+
+
+def _local_storage_script(origins: list) -> str:
+    payload = []
+    for origin in origins:
+        items = origin.get("localStorage")
+        if not isinstance(items, list) or not origin.get("origin"):
+            continue
+        clean = []
+        for item in items:
+            if isinstance(item, dict) and item.get("name") is not None:
+                clean.append({"name": str(item["name"]), "value": str(item.get("value") or "")})
+        if clean:
+            payload.append({"origin": str(origin["origin"]), "localStorage": clean})
+    if not payload:
+        return ""
+    return (
+        "(() => {"
+        f"const origins = {json.dumps(payload)};"
+        "const match = origins.find((item) => item.origin === location.origin);"
+        "if (!match) return;"
+        "for (const item of match.localStorage) {"
+        "try { localStorage.setItem(item.name, item.value); } catch (e) {}"
+        "}"
+        "})();"
+    )
 
 
 async def _replace_text(page, locator, text: str) -> None:

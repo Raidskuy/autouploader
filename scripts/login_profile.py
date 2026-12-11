@@ -55,12 +55,23 @@ async def _login(channel_id: str) -> None:
         page = context.pages[0] if context.pages else await context.new_page()
         await page.goto("https://studio.youtube.com/", wait_until="domcontentloaded")
         await asyncio.get_running_loop().run_in_executor(None, sys.stdin.readline)
-        await context.close()
+        state_path = profile / "storage_state.json"
+        export_error = None
+        try:
+            await context.storage_state(path=str(state_path))
+        except Exception as exc:
+            export_error = exc
+        finally:
+            await context.close()
+        if export_error is not None or not state_path.is_file():
+            raise SystemExit(f"Could not export storage_state.json: {export_error or 'file missing'}")
 
     if not profile_is_ready(profile):
         raise SystemExit("Chromium did not write a profile. Sign in again and press Enter only after Studio loads.")
     print(f"Profile saved: {profile}")
-    print("Copy it to the Pi with:")
+    print(f"Decrypted session saved: {profile / 'storage_state.json'}")
+    print("Copy the whole profile folder to the Pi. storage_state.json is what Linux can read;")
+    print("the Cookies database from Windows Chrome stays encrypted with DPAPI.")
     print(f'scp -r "{profile}" {PI_PROFILES}')
 
 

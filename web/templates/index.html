@@ -16,7 +16,7 @@
 </head>
 <body class="min-h-full text-zinc-100 antialiased">
   <p id="boot" class="px-6 py-8 text-sm text-zinc-400">Loading dashboard… If this stays, the Pi needs access to the Tailwind and Alpine CDNs.</p>
-  <div x-data="dashboard()" x-init="boot()" x-cloak class="mx-auto max-w-6xl px-4 py-6 sm:px-6">
+  <div x-data="dashboard()" x-init="boot()" x-cloak class="mx-auto w-full max-w-[1600px] px-6 py-6">
     <header class="flex flex-col gap-4 sm:flex-row sm:items-end sm:justify-between">
       <div>
         <p class="text-xs font-medium uppercase tracking-[0.18em] text-emerald-400">Raspberry Pi</p>
@@ -124,7 +124,16 @@
         <p class="text-xs text-zinc-500">A new file is registered after its size stays unchanged for two scans, so a partial copy is skipped.</p>
       </div>
       <div class="overflow-x-auto rounded-2xl border border-white/10">
-        <table class="min-w-full text-left text-sm">
+        <table class="w-full table-fixed text-left text-sm">
+          <colgroup>
+            <col>
+            <col style="width:11rem">
+            <col>
+            <col style="width:5rem">
+            <col style="width:9rem">
+            <col style="width:260px">
+            <col style="width:14rem">
+          </colgroup>
           <thead class="bg-zinc-900/90 text-xs uppercase tracking-wide text-zinc-500">
             <tr>
               <th class="px-4 py-3 font-medium">File</th>
@@ -132,29 +141,34 @@
               <th class="px-4 py-3 font-medium">Title</th>
               <th class="px-4 py-3 font-medium">Size</th>
               <th class="px-4 py-3 font-medium">Added</th>
-              <th class="px-4 py-3 font-medium">Status</th>
-              <th class="px-4 py-3 font-medium">Actions</th>
+              <th class="max-w-[260px] px-4 py-3 font-medium">Status</th>
+              <th class="sticky right-0 z-10 min-w-[130px] whitespace-nowrap bg-zinc-900 px-4 py-3 font-medium">Actions</th>
             </tr>
           </thead>
           <tbody class="divide-y divide-white/5 bg-zinc-950/40">
             <template x-for="video in queue" :key="video.id">
               <tr>
                 <td class="px-4 py-3">
-                  <div class="flex items-center gap-3">
+                  <div class="flex min-w-0 items-center gap-3">
                     <div class="flex h-10 w-10 shrink-0 items-center justify-center rounded-lg bg-zinc-800 text-[10px] font-semibold text-zinc-400">MP4</div>
-                    <span class="font-medium" x-text="video.filename"></span>
+                    <span class="truncate font-medium" :title="video.filename" x-text="video.filename"></span>
                   </div>
                 </td>
                 <td class="px-4 py-3"><span class="rounded-full px-2 py-1 text-xs" :class="badge(video.channel_id)" x-text="channelName(video.channel_id)"></span></td>
-                <td class="max-w-xs px-4 py-3 text-zinc-300" x-text="video.title"></td>
+                <td class="px-4 py-3 text-zinc-300"><span class="block truncate" :title="video.title" x-text="video.title"></span></td>
                 <td class="px-4 py-3 tabular-nums" x-text="Number(video.file_size_mb).toFixed(1)"></td>
                 <td class="px-4 py-3 text-zinc-400" x-text="fmtTime(video.created_at)"></td>
-                <td class="px-4 py-3">
-                  <span class="rounded-full px-2 py-1 text-xs" :class="statusClass(video.status)" :title="video.error_message || ''" x-text="statusLabel(video.status)"></span>
-                  <p x-show="video.error_message" class="mt-1 max-w-xs text-xs text-red-300" x-text="video.error_message"></p>
+                <td class="max-w-[260px] px-4 py-3 align-top">
+                  <span class="rounded-full px-2 py-1 text-xs" :class="statusClass(video.status)" x-text="statusLabel(video.status)"></span>
+                  <p x-show="video.error_message"
+                     @click="expandedError = expandedError === video.id ? null : video.id"
+                     class="mt-1 cursor-pointer text-xs text-red-300"
+                     :class="expandedError === video.id ? 'whitespace-pre-wrap break-words' : 'line-clamp-2'"
+                     :title="expandedError === video.id ? 'Click to collapse' : 'Click to read the full error'"
+                     x-text="video.error_message"></p>
                 </td>
-                <td class="px-4 py-3">
-                  <div class="flex flex-wrap gap-2">
+                <td class="sticky right-0 z-10 min-w-[130px] whitespace-nowrap bg-zinc-950 px-4 py-3 align-top">
+                  <div class="flex flex-nowrap gap-2">
                     <button type="button" x-show="video.status === 'queued'" @click="uploadNow(video)" :disabled="busyId === video.id"
                       class="rounded-lg bg-emerald-400 px-3 py-1.5 text-xs font-semibold text-zinc-950 disabled:opacity-50">Upload Now</button>
                     <button type="button" x-show="video.status === 'failed'" @click="retry(video)" :disabled="busyId === video.id" :title="video.error_message || 'Retry'"
@@ -380,6 +394,7 @@
         accessSaving: false,
         newAccess: { ip: '', name: '' },
         busyId: null,
+        expandedError: null,
         error: '',
         notice: '',
         lastRefresh: '',

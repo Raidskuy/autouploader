@@ -202,6 +202,14 @@ class Database:
             ).fetchone()
             return dict(row) if row else None
 
+    def relocate_file(self, video_id: int, *, filename: str, filepath: str) -> None:
+        with self._lock:
+            self.conn.execute(
+                "UPDATE videos SET filename=?, filepath=? WHERE id=?",
+                (filename, filepath, video_id),
+            )
+            self.conn.commit()
+
     def oldest_queued(self, channel_id: str) -> dict[str, Any] | None:
         with self._lock:
             row = self.conn.execute(
