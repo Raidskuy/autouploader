@@ -230,6 +230,14 @@ class Settings:
         raw = self.chromium_path.strip()
         if not raw:
             return None
+        # A Pi .env often contains /usr/bin/chromium. On Windows that path does not
+        # exist, so Playwright should use the Chromium installed in this .venv.
+        if os.name == "nt" and (raw.startswith("/") or not Path(raw).exists()):
+            logger.warning(
+                "Ignoring CHROMIUM_PATH={} on Windows. Using the Playwright Chromium binary.",
+                raw,
+            )
+            return None
         if Path(raw).exists():
             return raw
         if sys.platform != "linux":
@@ -284,6 +292,8 @@ class Settings:
             if not isinstance(entry, dict):
                 raise ValueError("each channel must be an object")
             payload = {key: value for key, value in entry.items() if key in allowed}
+            if "max_daily_uploads" not in payload and "daily_limit" in entry:
+                payload["max_daily_uploads"] = entry["daily_limit"]
             channels.append(ChannelConfig(**payload).normalized())
         ids = [channel.id for channel in channels]
         if len(ids) != len(set(ids)):

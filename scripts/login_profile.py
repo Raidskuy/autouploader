@@ -2,13 +2,14 @@
 """Open a visible browser, log in to YouTube Studio, and save the channel profile.
 
 Example:
-    python scripts/login_profile.py --channel ichikiwir_id
+    python scripts/login_profile.py --channel ichikiwier_id
 """
 
 from __future__ import annotations
 
 import argparse
 import asyncio
+import os
 import sys
 from pathlib import Path
 
@@ -17,7 +18,12 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from core.config import CHANNEL_ID_RE, get_settings, setup_logging
-from uploaders.base import clear_profile_locks, persistent_context_options, profile_is_ready
+from uploaders.base import (
+    WEBDRIVER_INIT_SCRIPT,
+    clear_profile_locks,
+    persistent_context_options,
+    profile_is_ready,
+)
 
 PI_PROFILES = "raidskuy-pi@100.108.2.49:/home/raidskuy-pi/pi-auto-uploader/profiles/"
 
@@ -44,9 +50,8 @@ async def _login(channel_id: str) -> None:
     print("3. Wait until YouTube Studio finishes loading.")
     print("4. Come back to this terminal and press Enter to save the profile.")
     async with async_playwright() as playwright:
-        context = await playwright.chromium.launch_persistent_context(
-            **persistent_context_options(settings, profile, headless=False)
-        )
+        context = await _launch_login_context(playwright, settings, profile)
+        await context.add_init_script(WEBDRIVER_INIT_SCRIPT)
         page = context.pages[0] if context.pages else await context.new_page()
         await page.goto("https://studio.youtube.com/", wait_until="domcontentloaded")
         await asyncio.get_running_loop().run_in_executor(None, sys.stdin.readline)
@@ -57,6 +62,41 @@ async def _login(channel_id: str) -> None:
     print(f"Profile saved: {profile}")
     print("Copy it to the Pi with:")
     print(f'scp -r "{profile}" {PI_PROFILES}')
+
+
+def _windows_chrome_installed() -> bool:
+    roots = [
+        os.environ.get("PROGRAMFILES", r"C:\Program Files"),
+        os.environ.get("PROGRAMFILES(X86)", r"C:\Program Files (x86)"),
+        os.environ.get("LOCALAPPDATA", ""),
+    ]
+    for root in roots:
+        if root and (Path(root) / "Google" / "Chrome" / "Application" / "chrome.exe").is_file():
+            return True
+    try:
+        import winreg
+    except ImportError:
+        return False
+    for hive in (winreg.HKEY_CURRENT_USER, winreg.HKEY_LOCAL_MACHINE):
+        try:
+            with winreg.OpenKey(hive, r"SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths\chrome.exe"):
+                return True
+        except OSError:
+            continue
+    return False
+
+
+async def _launch_login_context(playwright, settings, profile):
+    options = persistent_context_options(settings, profile, headless=False)
+    if os.name != "nt":
+        return await playwright.chromium.launch_persistent_context(**options)
+    options["executable_path"] = None
+    if _windows_chrome_installed():
+        options["channel"] = "chrome"
+        print("Opening Google Chrome for this login.")
+    else:
+        print("Google Chrome is not installed. Opening the bundled Chromium instead.")
+    return await playwright.chromium.launch_persistent_context(**options)
 
 
 def main() -> None:

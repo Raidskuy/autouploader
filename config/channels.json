@@ -1,15 +1,84 @@
 {
   "channels": [
     {
-      "id": "ichikiwir_id",
-      "name": "Ichikiwir Indonesia",
-      "platform": "youtube_shorts",
+      "id": "ichikiwier_id",
+      "name": "Ichikiwier ID (Gaming)",
       "enabled": true,
-      "upload_times": ["09:00", "14:00", "19:30"],
-      "max_daily_uploads": 3,
+      "upload_times": ["06:12", "11:37", "16:18"],
       "default_privacy": "public",
-      "default_tags": ["shorts", "viral"],
-      "gdrive_folder": "Shorts_Archive/ichikiwir_id"
+      "daily_limit": 3
+    },
+    {
+      "id": "ichikiwier_tech",
+      "name": "Ichikiwier Tech (Teknologi)",
+      "enabled": true,
+      "upload_times": ["06:38", "11:56", "17:12"],
+      "default_privacy": "public",
+      "daily_limit": 3
+    },
+    {
+      "id": "ichikiwier_sport",
+      "name": "Ichikiwier Sport (Olahraga)",
+      "enabled": true,
+      "upload_times": ["07:04", "12:14", "18:07"],
+      "default_privacy": "public",
+      "daily_limit": 3
+    },
+    {
+      "id": "ichikiwier_bijaksana",
+      "name": "Ichikiwier Bijaksana (Podcast)",
+      "enabled": true,
+      "upload_times": ["07:29", "12:33", "19:24"],
+      "default_privacy": "public",
+      "daily_limit": 3
+    },
+    {
+      "id": "ichikiwier_viral",
+      "name": "Ichikiwier Viral (Viral Content)",
+      "enabled": true,
+      "upload_times": ["07:51", "12:52", "20:36"],
+      "default_privacy": "public",
+      "daily_limit": 3
+    },
+    {
+      "id": "ichikiwier_global",
+      "name": "Ichikiwier Global (Gaming EN)",
+      "enabled": true,
+      "upload_times": ["06:23", "19:08", "00:14"],
+      "default_privacy": "public",
+      "daily_limit": 3
+    },
+    {
+      "id": "ichikiwier_universe",
+      "name": "Ichikiwier Universe (Viral Content EN)",
+      "enabled": true,
+      "upload_times": ["07:16", "19:39", "00:49"],
+      "default_privacy": "public",
+      "daily_limit": 3
+    },
+    {
+      "id": "ichikiwier_mind",
+      "name": "Ichikiwier Mind (Podcast EN)",
+      "enabled": true,
+      "upload_times": ["08:05", "20:04", "01:26"],
+      "default_privacy": "public",
+      "daily_limit": 3
+    },
+    {
+      "id": "ichikiwier_tech_global",
+      "name": "Ichikiwier Tech Global (Teknologi EN)",
+      "enabled": true,
+      "upload_times": ["08:52", "20:27", "02:03"],
+      "default_privacy": "public",
+      "daily_limit": 3
+    },
+    {
+      "id": "ichikiwier_sports_en",
+      "name": "Ichikiwier Sports EN (Olahraga EN)",
+      "enabled": false,
+      "upload_times": ["09:41", "20:51", "02:41"],
+      "default_privacy": "public",
+      "daily_limit": 3
     }
   ]
 }

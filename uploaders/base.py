@@ -31,8 +31,18 @@ class BaseUploader(ABC):
         """Upload one video and return its public URL (possibly empty)."""
 
 
+WEBDRIVER_INIT_SCRIPT = (
+    "Object.defineProperty(navigator, 'webdriver', {get: () => undefined})"
+)
+
+
 def browser_args() -> list[str]:
-    args = ["--no-sandbox", "--disable-dev-shm-usage", "--disable-gpu"]
+    args = [
+        "--no-sandbox",
+        "--disable-dev-shm-usage",
+        "--disable-gpu",
+        "--disable-blink-features=AutomationControlled",
+    ]
     if platform.system() == "Linux":
         args.append("--disable-extensions")
     return args
@@ -58,6 +68,7 @@ def persistent_context_options(settings: Settings, profile_dir: Path, *, headles
         "user_data_dir": str(profile_dir),
         "headless": headless,
         "args": browser_args(),
+        "ignore_default_args": ["--enable-automation"],
         "viewport": {"width": 1400, "height": 900},
         "locale": "en-US",
         "timezone_id": settings.timezone,

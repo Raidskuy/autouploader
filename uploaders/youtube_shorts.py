@@ -16,6 +16,7 @@ from core.config import ChannelConfig, Settings, get_settings, is_inside
 from core.database import parse_tags
 from core.queue_scanner import coerce_metadata, read_sidecar
 from uploaders.base import (
+    WEBDRIVER_INIT_SCRIPT,
     BaseUploader,
     SessionExpiredError,
     UploadStepError,
@@ -60,6 +61,7 @@ class YouTubeShortsUploader(BaseUploader):
                 )
             )
             context.set_default_timeout(60_000)
+            await context.add_init_script(WEBDRIVER_INIT_SCRIPT)
             page = context.pages[0] if context.pages else await context.new_page()
             for extra in list(context.pages)[1:]:
                 await extra.close()
