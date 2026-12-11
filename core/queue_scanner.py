@@ -25,14 +25,48 @@ class IngestRejected(Exception):
         self.detail = detail
 
 
+_LEADING_INDEX = (
+    re.compile(r"^\d{1,3}\s*[-–—_.]+\s*"),
+    re.compile(r"^\d{1,3}\s+[-–—]\s+"),
+    re.compile(r"^\d{1,3}\.\s+"),
+)
+_SC_TAIL = re.compile(
+    r"(?:_|\s)+SC(?:\s*[:：]\s*|_|\s+)@?([A-Za-z0-9.]{1,60})\s*$",
+    re.IGNORECASE,
+)
+_SC_STOP = frozenset({
+    "the", "and", "for", "you", "your", "this", "that", "with", "from", "full",
+    "video", "works", "how", "what", "why", "when", "yang", "dan", "untuk",
+    "ini", "itu", "dengan", "dari", "tidak",
+})
+
+
+def _clean_stem(raw: str) -> str:
+    """Same rules as Klipku: drop a leading index and a trailing SC tag, keep spaces."""
+    text = Path(str(raw or "")).name
+    if text.lower().endswith(".mp4"):
+        text = text[:-4]
+    text = text.replace("：", ":").replace("＠", "@").replace("\u00a0", " ")
+    previous = None
+    while previous != text:
+        previous = text
+        for pattern in _LEADING_INDEX:
+            text = pattern.sub("", text)
+    match = _SC_TAIL.search(text)
+    if match:
+        handle = match.group(1).replace("_", "").replace(".", "").lower()
+        if handle not in _SC_STOP:
+            text = text[:match.start()]
+    text = text.replace("_", " ")
+    text = re.sub(r"[\x00-\x1f]", "", text)
+    return re.sub(r"\s+", " ", text).strip()
+
+
 def _safe_upload_name(raw: str) -> str:
-    name = Path(raw or "").name
-    name = re.sub(r"[^A-Za-z0-9._-]+", "_", name).strip("._")
-    if not name.lower().endswith(".mp4"):
-        name = f"{name or 'video'}.mp4"
-    if len(name) > 180:
-        name = name[:176] + ".mp4"
-    return name
+    stem = re.sub(r'[<>:"/\\|?*]', "", _clean_stem(raw)).strip(" .") or "video"
+    if len(stem) > 170:
+        stem = stem[:170].rstrip(" .") or "video"
+    return f"{stem}.mp4"
 
 
 def _unique_mp4_name(dest_dir: Path, filename: str) -> str:
@@ -48,14 +82,14 @@ def _unique_mp4_name(dest_dir: Path, filename: str) -> str:
 
 
 def title_from_filename(filename: str) -> str:
-    stem = Path(filename).stem.replace("_", " ").replace("-", " ")
+    stem = _clean_stem(filename).replace("-", " ")
     collapsed = " ".join(stem.split())
     return (collapsed or "Untitled Short")[:100]
 
 
 def coerce_metadata(raw: dict[str, Any] | None, *, filename: str, channel: ChannelConfig) -> dict[str, Any]:
     source = raw or {}
-    title = str(source.get("title") or "").strip() or title_from_filename(filename)
+    title = _clean_stem(str(source.get("title") or "")) or title_from_filename(filename)
     description = str(source.get("description") or "")
     privacy = str(source.get("privacy") or channel.default_privacy or "public").strip().lower()
     if privacy not in PRIVACY_VALUES:
