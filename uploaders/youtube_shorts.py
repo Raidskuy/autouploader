@@ -1,0 +1,413 @@
+"""Upload one Short through YouTube Studio with a persistent Chromium profile."""
+
+from __future__ import annotations
+
+import asyncio
+import gc
+import platform
+import re
+import time
+from pathlib import Path
+from urllib.parse import urlparse
+
+from loguru import logger
+
+from core.config import ChannelConfig, Settings, get_settings, is_inside
+from core.database import parse_tags
+from core.queue_scanner import coerce_metadata, read_sidecar
+from uploaders.base import (
+    BaseUploader,
+    SessionExpiredError,
+    UploadStepError,
+    clear_profile_locks,
+    persistent_context_options,
+    profile_is_ready,
+)
+
+VISIBILITY = {
+    "public": "PUBLIC",
+    "unlisted": "UNLISTED",
+    "private": "PRIVATE",
+}
+
+
+class YouTubeShortsUploader(BaseUploader):
+    platform = "youtube_shorts"
+
+    def __init__(self, settings: Settings | None = None) -> None:
+        self.settings = settings or get_settings()
+
+    async def upload(self, video: dict, channel: ChannelConfig, profile_dir: Path) -> str:
+        path = Path(video["filepath"])
+        self._check_inputs(path, channel, profile_dir)
+        metadata = await self._metadata(path, video, channel)
+        clear_profile_locks(profile_dir)
+        try:
+            from playwright.async_api import async_playwright
+        except ImportError as exc:
+            raise UploadStepError(
+                "browser",
+                "playwright is not installed. Run: python -m playwright install chromium",
+            ) from exc
+
+        step = "launch"
+        async with async_playwright() as playwright:
+            context = await playwright.chromium.launch_persistent_context(
+                **persistent_context_options(
+                    self.settings,
+                    profile_dir,
+                    headless=self.settings.headless,
+                )
+            )
+            context.set_default_timeout(60_000)
+            page = context.pages[0] if context.pages else await context.new_page()
+            for extra in list(context.pages)[1:]:
+                await extra.close()
+            try:
+                step = "open-studio"
+                await page.goto(
+                    "https://studio.youtube.com/",
+                    wait_until="domcontentloaded",
+                    timeout=90_000,
+                )
+                await page.wait_for_timeout(1500)
+                self._raise_if_login(page, channel)
+
+                step = "open-upload"
+                if not await self._open_upload_dialog(page):
+                    await page.goto(
+                        "https://www.youtube.com/upload",
+                        wait_until="domcontentloaded",
+                        timeout=90_000,
+                    )
+                    self._raise_if_login(page, channel)
+
+                step = "choose-file"
+                file_input = page.locator("input[type='file']").first
+                await file_input.wait_for(state="attached", timeout=60_000)
+                await file_input.set_input_files(str(path))
+                logger.info("Uploading {} to YouTube Studio", path.name)
+
+                step = "metadata"
+                await self._fill_metadata(page, metadata)
+
+                step = "wizard"
+                await self._advance_to_visibility(page)
+
+                step = "visibility"
+                await self._choose_visibility(page, metadata["privacy"])
+
+                step = "processing"
+                await self._wait_until_publishable(page)
+
+                step = "publish"
+                url = await self._extract_url(page)
+                await self._publish(page)
+                url = await self._extract_url(page) or url
+                if not url:
+                    logger.warning("Published {} but no video URL was visible", path.name)
+                else:
+                    logger.info("YouTube URL for {}: {}", path.name, url)
+                return url or ""
+            except SessionExpiredError:
+                await self._screenshot(page)
+                raise
+            except UploadStepError:
+                await self._screenshot(page)
+                raise
+            except Exception as exc:
+                await self._screenshot(page)
+                raise UploadStepError(step, str(exc)) from exc
+            finally:
+                await context.close()
+                gc.collect()
+
+    def _check_inputs(self, path: Path, channel: ChannelConfig, profile_dir: Path) -> None:
+        if not path.is_file():
+            raise UploadStepError("prepare", f"Video file does not exist: {path}")
+        channel_queue = self.settings.queue_dir / channel.id
+        if path.parent.name != channel.id or not is_inside(path, channel_queue):
+            raise UploadStepError(
+                "prepare",
+                f"Refusing to upload a file that is not inside queue/{channel.id}",
+            )
+        expected_profile = self.settings.profiles_dir / channel.id
+        if profile_dir.resolve() != expected_profile.resolve():
+            raise UploadStepError(
+                "prepare",
+                f"Refusing to use a browser profile other than profiles/{channel.id}",
+            )
+        if not profile_dir.exists() or not profile_is_ready(profile_dir):
+            raise UploadStepError(
+                "prepare",
+                f"Browser profile is missing for {channel.id}. "
+                f"Run: python scripts/login_profile.py --channel {channel.id}",
+            )
+
+    async def _metadata(self, path: Path, video: dict, channel: ChannelConfig) -> dict:
+        _state, sidecar = await read_sidecar(path.with_suffix(".json"))
+        merged = coerce_metadata(sidecar, filename=video["filename"], channel=channel)
+        merged["title"] = (video.get("title") or merged["title"])[:100]
+        merged["description"] = (video.get("description") or merged["description"] or "")[:5000]
+        merged["privacy"] = video.get("privacy") or merged["privacy"]
+        tags = parse_tags(video.get("tags_json"))
+        if tags:
+            merged["tags"] = tags
+        merged["tags"] = _limit_tags(merged["tags"])
+        if merged["privacy"] not in VISIBILITY:
+            merged["privacy"] = "public"
+        return merged
+
+    def _raise_if_login(self, page, channel: ChannelConfig) -> None:
+        host = urlparse(page.url).netloc
+        if host.endswith("accounts.google.com") or "ServiceLogin" in page.url:
+            raise SessionExpiredError(
+                f"YouTube session expired for channel {channel.id}. "
+                f"On Windows run `python scripts/login_profile.py --channel {channel.id}`, "
+                f"then copy profiles/{channel.id} to the Pi. The scheduler will keep running."
+            )
+
+    async def _open_upload_dialog(self, page) -> bool:
+        try:
+            create = page.locator("#create-icon").first
+            await create.wait_for(state="visible", timeout=30_000)
+            await create.click()
+            item = page.locator("#text-item-0").first
+            await item.wait_for(state="visible", timeout=10_000)
+            await item.click()
+            await page.locator("input[type='file']").first.wait_for(state="attached", timeout=15_000)
+            return True
+        except Exception:
+            logger.warning("Create → Upload videos was not clickable; opening /upload instead")
+            return False
+
+    async def _fill_metadata(self, page, metadata: dict) -> None:
+        title = page.locator("#title-textarea #textbox").first
+        await title.wait_for(state="visible", timeout=120_000)
+        await _replace_text(page, title, metadata["title"])
+        description = page.locator("#description-textarea #textbox").first
+        if await description.count():
+            await _replace_text(page, description, metadata["description"])
+        await self._set_audience(page, made_for_kids=bool(metadata["made_for_kids"]))
+        await self._set_tags(page, metadata["tags"])
+
+    async def _set_audience(self, page, *, made_for_kids: bool) -> None:
+        name = "VIDEO_MADE_FOR_KIDS_MFK" if made_for_kids else "VIDEO_MADE_FOR_KIDS_NOT_MFK"
+        radio = page.locator(f"tp-yt-paper-radio-button[name='{name}']").first
+        await radio.wait_for(state="visible", timeout=30_000)
+        await radio.click()
+
+    async def _set_tags(self, page, tags: list[str]) -> None:
+        if not tags:
+            return
+        box = page.locator("#tags-container input, #tags-container #text-input").first
+        if not await box.count() or not await box.is_visible():
+            toggle = page.locator("#toggle-button").first
+            if await toggle.count():
+                await toggle.click()
+        try:
+            await box.wait_for(state="visible", timeout=8_000)
+        except Exception:
+            logger.warning("Tags field was not visible; continuing without tags")
+            return
+        for tag in tags:
+            await box.click()
+            await box.fill(tag)
+            await box.press("Enter")
+
+    async def _advance_to_visibility(self, page) -> None:
+        for _ in range(3):
+            if await self._visibility_visible(page):
+                return
+            button = page.locator("#next-button").first
+            await button.wait_for(state="visible", timeout=30_000)
+            await self._wait_enabled(page, "#next-button")
+            await button.click()
+            try:
+                await page.locator("tp-yt-paper-radio-button[name='PUBLIC']").first.wait_for(
+                    state="visible",
+                    timeout=2_500,
+                )
+                return
+            except Exception:
+                continue
+        if not await self._visibility_visible(page):
+            raise UploadStepError("wizard", "Visibility step did not appear")
+
+    async def _visibility_visible(self, page) -> bool:
+        try:
+            return await page.locator("tp-yt-paper-radio-button[name='PUBLIC']").first.is_visible()
+        except Exception:
+            return False
+
+    async def _choose_visibility(self, page, privacy: str) -> None:
+        name = VISIBILITY[privacy]
+        radio = page.locator(f"tp-yt-paper-radio-button[name='{name}']").first
+        await radio.wait_for(state="visible", timeout=30_000)
+        await radio.click()
+
+    async def _wait_until_publishable(self, page) -> None:
+        deadline = time.monotonic() + self.settings.upload_timeout_seconds
+        last_log = 0.0
+        phase_started: float | None = None
+        while time.monotonic() < deadline:
+            state = await page.evaluate(_PROGRESS_JS)
+            if not isinstance(state, dict):
+                await asyncio.sleep(2)
+                continue
+            now = time.monotonic()
+            if now - last_log > 30:
+                logger.info("YouTube progress: {}", (state.get("text") or "")[:240].replace("\n", " "))
+                last_log = now
+            if state.get("uploading") or not state.get("ready"):
+                await asyncio.sleep(2)
+                continue
+            if phase_started is None:
+                phase_started = now
+            text = (state.get("text") or "").lower()
+            background = any(word in text for word in ("continue", "dilanjutkan", "background", "latar"))
+            settled = bool(state.get("settled")) or background
+            if not settled and now < phase_started + 180:
+                await asyncio.sleep(2)
+                continue
+            if state.get("publishable"):
+                if not settled:
+                    logger.info("Publishing while YouTube finishes processing in the background")
+                return
+            await asyncio.sleep(2)
+        raise UploadStepError("processing", "Timed out waiting for YouTube upload processing")
+
+    async def _publish(self, page) -> None:
+        await self._wait_enabled(page, "#done-button")
+        button = page.locator("#done-button").first
+        await button.click()
+        try:
+            await page.wait_for_timeout(1500)
+            await page.wait_for_function(
+                """() => {
+                    const text = (document.body.innerText || '').toLowerCase();
+                    return text.includes('video published')
+                        || text.includes('video dipublikasikan')
+                        || text.includes('video saved')
+                        || text.includes('video disimpan')
+                        || !document.querySelector('ytcp-uploads-dialog');
+                }""",
+                timeout=60_000,
+            )
+        except Exception:
+            logger.warning("Publish was clicked but the confirmation text was not detected")
+
+    async def _extract_url(self, page) -> str:
+        href = ""
+        link = page.locator(
+            "a[href*='youtu.be/'], a[href*='youtube.com/watch'], a[href*='youtube.com/shorts/']"
+        ).first
+        if await link.count():
+            href = await link.get_attribute("href") or ""
+        if href.startswith("http"):
+            return href
+        match = re.search(r"studio\.youtube\.com/video/([A-Za-z0-9_-]{11})", page.url)
+        if match:
+            return f"https://youtu.be/{match.group(1)}"
+        return ""
+
+    async def _wait_enabled(self, page, selector: str) -> None:
+        await page.wait_for_function(_ENABLED_JS, arg=selector, timeout=60_000)
+
+    async def _screenshot(self, page) -> None:
+        try:
+            target = self.settings.log_dir / "last_upload_error.png"
+            target.parent.mkdir(parents=True, exist_ok=True)
+            await page.screenshot(path=str(target), full_page=False)
+            logger.error("Saved the failed upload screen to {}", target)
+        except Exception:
+            logger.debug("Could not save an upload error screenshot")
+
+
+async def _replace_text(page, locator, text: str) -> None:
+    await locator.click()
+    modifier = "Meta" if platform.system() == "Darwin" else "Control"
+    await page.keyboard.press(f"{modifier}+A")
+    await page.keyboard.press("Backspace")
+    if text:
+        await page.keyboard.insert_text(text)
+
+
+def _limit_tags(tags: list[str]) -> list[str]:
+    cleaned: list[str] = []
+    total = 0
+    for tag in tags:
+        item = tag.strip().lstrip("#")
+        if not item or item in cleaned:
+            continue
+        if total + len(item) > 480 or len(cleaned) >= 15:
+            break
+        cleaned.append(item[:100])
+        total += len(item) + 1
+    return cleaned
+
+
+_ENABLED_JS = r"""(selector) => {
+    const visit = (node) => {
+        if (!node || !node.querySelector) return null;
+        const found = node.querySelector(selector);
+        if (found) return found;
+        for (const el of node.querySelectorAll('*')) {
+            if (el.shadowRoot) {
+                const inner = visit(el.shadowRoot);
+                if (inner) return inner;
+            }
+        }
+        return null;
+    };
+    const el = visit(document);
+    if (!el) return false;
+    return el.getAttribute('aria-disabled') !== 'true' && !el.hasAttribute('disabled');
+}"""
+
+
+_PROGRESS_JS = r"""() => {
+    function deepText(node) {
+        const chunks = [];
+        const visit = (current) => {
+            if (!current) return;
+            if (current.shadowRoot) visit(current.shadowRoot);
+            for (const child of current.childNodes || []) {
+                if (child.nodeType === 3) chunks.push(child.textContent || '');
+                else visit(child);
+            }
+        };
+        visit(node);
+        return chunks.join(' ').replace(/\s+/g, ' ').trim();
+    }
+    function deepOne(selector) {
+        const visit = (node) => {
+            if (!node || !node.querySelector) return null;
+            const found = node.querySelector(selector);
+            if (found) return found;
+            for (const el of node.querySelectorAll('*')) {
+                if (el.shadowRoot) {
+                    const inner = visit(el.shadowRoot);
+                    if (inner) return inner;
+                }
+            }
+            return null;
+        };
+        return visit(document);
+    }
+    const progress = deepOne('ytcp-video-upload-progress');
+    let text = deepText(progress);
+    if (!text) text = deepText(deepOne('ytcp-uploads-dialog'));
+    text = text.slice(0, 500);
+    const lower = text.toLowerCase();
+    const match = lower.match(/(\d{1,3})\s*%/);
+    const pct = match ? Number(match[1]) : null;
+    const uploading = pct !== null && pct < 100 && /(upload|unggah)/.test(lower);
+    const uploadDone = (pct !== null && pct >= 100) || /upload complete|upload selesai|unggahan selesai/.test(lower);
+    const settled = /checks complete|pemeriksaan selesai|processing complete|pemrosesan selesai/.test(lower);
+    const processing = /processing|memproses/.test(lower) && !settled;
+    const ready = !uploading && (uploadDone || processing || settled);
+    const done = deepOne('#done-button');
+    const publishable = !!done && done.getAttribute('aria-disabled') !== 'true' && !done.hasAttribute('disabled');
+    return { text, uploading, ready, processing, settled, publishable };
+}"""

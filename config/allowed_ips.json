@@ -1,0 +1,13 @@
+{
+  "allowed_ips": {
+    "127.0.0.1": "King Ziddan",
+    "::1": "King Ziddan (IPv6 Local)",
+    "100.126.21.91": "Ziddan",
+    "100.75.17.112": "Ziddan-HP",
+    "100.71.187.63": "Alqi",
+    "100.99.45.33": "Ali",
+    "100.z.z.z": "Gani",
+    "100.82.158.3": "Proxmox Server (ichikiwir)",
+    "100.108.2.49": "Raspberry Pi Self"
+  }
+}

@@ -1,0 +1,15 @@
+{
+  "channels": [
+    {
+      "id": "ichikiwir_id",
+      "name": "Ichikiwir Indonesia",
+      "platform": "youtube_shorts",
+      "enabled": true,
+      "upload_times": ["09:00", "14:00", "19:30"],
+      "max_daily_uploads": 3,
+      "default_privacy": "public",
+      "default_tags": ["shorts", "viral"],
+      "gdrive_folder": "Shorts_Archive/ichikiwir_id"
+    }
+  ]
+}

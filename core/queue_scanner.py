@@ -1,0 +1,341 @@
+"""Register queue/<channel_id>/*.mp4 files and their JSON sidecars."""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+from pathlib import Path
+from typing import Any
+
+import aiofiles
+from loguru import logger
+
+from core.config import CHANNEL_ID_RE, ChannelConfig, Settings, atomic_write_text, is_inside
+from core.database import Database, DuplicateVideo
+from core.storage_guard import StorageGuard
+
+PRIVACY_VALUES = {"public", "unlisted", "private"}
+
+
+class IngestRejected(Exception):
+    def __init__(self, status_code: int, detail: str) -> None:
+        super().__init__(detail)
+        self.status_code = status_code
+        self.detail = detail
+
+
+def _safe_upload_name(raw: str) -> str:
+    name = Path(raw or "").name
+    name = re.sub(r"[^A-Za-z0-9._-]+", "_", name).strip("._")
+    if not name.lower().endswith(".mp4"):
+        name = f"{name or 'video'}.mp4"
+    if len(name) > 180:
+        name = name[:176] + ".mp4"
+    return name
+
+
+def _unique_mp4_name(dest_dir: Path, filename: str) -> str:
+    candidate = dest_dir / filename
+    stem = Path(filename).stem
+    number = 2
+    while candidate.exists():
+        candidate = dest_dir / f"{stem}-{number}.mp4"
+        number += 1
+        if number > 1000:
+            raise IngestRejected(409, "too many files with that name")
+    return candidate.name
+
+
+def title_from_filename(filename: str) -> str:
+    stem = Path(filename).stem.replace("_", " ").replace("-", " ")
+    collapsed = " ".join(stem.split())
+    return (collapsed or "Untitled Short")[:100]
+
+
+def coerce_metadata(raw: dict[str, Any] | None, *, filename: str, channel: ChannelConfig) -> dict[str, Any]:
+    source = raw or {}
+    title = str(source.get("title") or "").strip() or title_from_filename(filename)
+    description = str(source.get("description") or "")
+    privacy = str(source.get("privacy") or channel.default_privacy or "public").strip().lower()
+    if privacy not in PRIVACY_VALUES:
+        privacy = "public"
+    tags = source.get("tags")
+    if not isinstance(tags, list) or not [item for item in tags if str(item).strip()]:
+        tags = list(channel.default_tags)
+    clean_tags = []
+    for tag in tags:
+        item = str(tag).strip()
+        if item and item not in clean_tags:
+            clean_tags.append(item)
+    return {
+        "title": title[:100],
+        "description": description[:5000],
+        "tags": clean_tags[:30],
+        "privacy": privacy,
+        "made_for_kids": bool(source.get("made_for_kids", False)),
+    }
+
+
+def fallback_metadata(filename: str, channel: ChannelConfig) -> dict[str, Any]:
+    meta = coerce_metadata(None, filename=filename, channel=channel)
+    meta["generated"] = True
+    return meta
+
+
+async def read_sidecar(path: Path) -> tuple[str, dict[str, Any] | None]:
+    """Return ('missing'|'invalid'|'ok', payload)."""
+    if not path.exists():
+        return "missing", None
+    try:
+        async with aiofiles.open(path, "r", encoding="utf-8") as handle:
+            raw = await handle.read()
+        payload = json.loads(raw)
+    except (OSError, json.JSONDecodeError):
+        return "invalid", None
+    if not isinstance(payload, dict):
+        return "invalid", None
+    return "ok", payload
+
+
+def write_json_exclusive(path: Path, payload: dict[str, Any]) -> bool:
+    """Create a sidecar only when it is still missing, so rsync cannot be overwritten."""
+    text = json.dumps(payload, indent=2, ensure_ascii=False) + "\n"
+    try:
+        fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+    except FileExistsError:
+        return False
+    try:
+        os.write(fd, text.encode("utf-8"))
+    finally:
+        os.close(fd)
+    return True
+
+
+class QueueScanner:
+    def __init__(self, settings: Settings, db: Database) -> None:
+        self.settings = settings
+        self.db = db
+        self.guard = StorageGuard(settings)
+        self._sizes: dict[str, int] = {}
+        self._hits: dict[str, int] = {}
+        self._bad_sidecars: set[Path] = set()
+
+    async def scan(self) -> int:
+        """Insert videos whose size has stayed unchanged long enough to be complete."""
+        self._forget_missing()
+        self.guard.log_if_needed(self.guard.status())
+        added = 0
+        current_sizes: dict[str, int] = {}
+        current_hits: dict[str, int] = {}
+        channels = {channel.id: channel for channel in self.settings.load_channels()}
+        for channel_dir in self._channel_dirs():
+            channel = channels.get(channel_dir.name)
+            if channel is None:
+                logger.warning(
+                    "Skipping queue/{} — that folder is not a channel in channels.json",
+                    channel_dir.name,
+                )
+                continue
+            for video_path in self._videos(channel_dir):
+                if video_path.parent.name != channel.id:
+                    logger.error("Skipping {} because its folder is not {}", video_path, channel.id)
+                    continue
+                try:
+                    size = video_path.stat().st_size
+                except OSError:
+                    continue
+                if size <= 0:
+                    continue
+                key = str(video_path.resolve())
+                if not is_inside(video_path, self.settings.queue_dir):
+                    logger.error("Skipping video outside the queue directory: {}", video_path)
+                    continue
+                current_sizes[key] = size
+                if self._sizes.get(key) == size:
+                    current_hits[key] = self._hits.get(key, 1) + 1
+                else:
+                    current_hits[key] = 1
+                if current_hits[key] < self.settings.scan_stable_passes:
+                    logger.debug("Waiting for a stable file size: {}", video_path.name)
+                    continue
+                if await self._upsert(video_path, channel, size):
+                    added += 1
+        self._sizes = current_sizes
+        self._hits = current_hits
+        return added
+
+    def ingress_budget(self) -> int:
+        """Bytes that can still be accepted without crossing the free-space or stock limits."""
+        status = self.guard.status()
+        self.guard.log_if_needed(status)
+        if status.free_bytes < status.min_free_bytes or status.stock_bytes > status.stock_cap_bytes:
+            raise IngestRejected(507, "Insufficient storage")
+        budget = min(
+            status.stock_cap_bytes - status.stock_bytes,
+            status.free_bytes - status.min_free_bytes,
+        )
+        if budget <= 0:
+            raise IngestRejected(507, "Insufficient storage")
+        return budget
+
+    def ingest_path(
+        self,
+        *,
+        channel_id: str,
+        source: Path,
+        original_name: str,
+        title: str,
+        description: str,
+        tags: list[str],
+        privacy: str,
+        size: int,
+        budget: int,
+    ) -> dict[str, Any]:
+        """Move a finished upload into queue/<channel_id>/ and register it."""
+        channel_id = channel_id.strip()
+        if not CHANNEL_ID_RE.fullmatch(channel_id):
+            raise IngestRejected(400, "invalid channel id")
+        channel = next((item for item in self.settings.load_channels() if item.id == channel_id), None)
+        if channel is None:
+            raise IngestRejected(404, "channel is not configured in channels.json")
+        privacy = (privacy or "public").strip().lower()
+        if privacy not in PRIVACY_VALUES:
+            raise IngestRejected(400, "privacy must be public, unlisted, or private")
+        if size <= 0 or not source.is_file():
+            raise IngestRejected(400, "empty video file")
+        if size > budget:
+            raise IngestRejected(507, "Insufficient storage")
+
+        dest_dir = self.settings.queue_dir / channel.id
+        dest_dir.mkdir(parents=True, exist_ok=True)
+        filename = _unique_mp4_name(dest_dir, _safe_upload_name(original_name))
+        final_path = dest_dir / filename
+        if final_path.parent.name != channel.id or not is_inside(final_path, dest_dir):
+            raise IngestRejected(400, "refusing to store a file outside its channel folder")
+        os.replace(source, final_path)
+        metadata = coerce_metadata(
+            {
+                "title": title,
+                "description": description,
+                "tags": tags,
+                "privacy": privacy,
+                "made_for_kids": False,
+            },
+            filename=filename,
+            channel=channel,
+        )
+        atomic_write_text(
+            final_path.with_suffix(".json"),
+            json.dumps(metadata, indent=2, ensure_ascii=False) + "\n",
+        )
+        resolved = str(final_path.resolve())
+        try:
+            video_id = self.db.insert_video(
+                channel_id=channel.id,
+                filename=filename,
+                filepath=resolved,
+                file_size_mb=round(size / (1024 * 1024), 3),
+                title=metadata["title"],
+                description=metadata["description"],
+                tags=metadata["tags"],
+                privacy=metadata["privacy"],
+                created_at=self.settings.now().isoformat(timespec="seconds"),
+            )
+        except DuplicateVideo as exc:
+            final_path.unlink(missing_ok=True)
+            final_path.with_suffix(".json").unlink(missing_ok=True)
+            raise IngestRejected(409, "this file is already queued") from exc
+        except Exception:
+            final_path.unlink(missing_ok=True)
+            final_path.with_suffix(".json").unlink(missing_ok=True)
+            raise
+        logger.info("Ingested {} into queue/{}", filename, channel.id)
+        return {"status": "queued", "channel_id": channel.id, "filename": filename, "id": video_id}
+
+    async def _upsert(self, video_path: Path, channel: ChannelConfig, size: int) -> bool:
+        metadata = await self._metadata_for(video_path, channel)
+        size_mb = round(size / (1024 * 1024), 3)
+        resolved = str(video_path.resolve())
+        existing = self.db.get_by_filepath(resolved)
+        if existing:
+            if existing["status"] == "queued":
+                self.db.refresh_queued(
+                    existing["id"],
+                    file_size_mb=size_mb,
+                    title=metadata["title"],
+                    description=metadata["description"],
+                    tags=metadata["tags"],
+                    privacy=metadata["privacy"],
+                )
+            return False
+        try:
+            self.db.insert_video(
+                channel_id=channel.id,
+                filename=video_path.name,
+                filepath=resolved,
+                file_size_mb=size_mb,
+                title=metadata["title"],
+                description=metadata["description"],
+                tags=metadata["tags"],
+                privacy=metadata["privacy"],
+                created_at=self.settings.now().isoformat(timespec="seconds"),
+            )
+        except DuplicateVideo:
+            return False
+        logger.info("Queued {} for {}", video_path.name, channel.id)
+        return True
+
+    async def _metadata_for(self, video_path: Path, channel: ChannelConfig) -> dict[str, Any]:
+        sidecar = video_path.with_suffix(".json")
+        state, payload = await read_sidecar(sidecar)
+        if state == "missing":
+            payload = fallback_metadata(video_path.name, channel)
+            if write_json_exclusive(sidecar, payload):
+                logger.info("Wrote fallback metadata for {}", video_path.name)
+            else:
+                state, payload = await read_sidecar(sidecar)
+                if state != "ok":
+                    payload = fallback_metadata(video_path.name, channel)
+        elif state == "invalid":
+            if sidecar not in self._bad_sidecars:
+                logger.warning("Invalid sidecar {}, using filename defaults", sidecar)
+                self._bad_sidecars.add(sidecar)
+            payload = None
+        return coerce_metadata(payload, filename=video_path.name, channel=channel)
+
+    def _forget_missing(self) -> None:
+        rows = self.db.list_videos(("queued", "failed"), limit=1000)
+        for row in rows:
+            filepath = row["filepath"]
+            if filepath.startswith("archived://"):
+                continue
+            if Path(filepath).exists():
+                continue
+            logger.warning("Dropping missing file from the database: {}", filepath)
+            try:
+                self.db.delete_video(row["id"])
+            except Exception:
+                logger.exception("Could not drop missing video {}", row["id"])
+
+    def _channel_dirs(self) -> list[Path]:
+        root = self.settings.queue_dir
+        if not root.exists():
+            return []
+        found: list[Path] = []
+        for path in sorted(root.iterdir(), key=lambda item: item.name):
+            if not path.is_dir() or path.name.startswith("."):
+                continue
+            if not CHANNEL_ID_RE.fullmatch(path.name):
+                logger.warning("Ignoring queue folder with an invalid channel id: {}", path.name)
+                continue
+            found.append(path)
+        return found
+
+    def _videos(self, channel_dir: Path) -> list[Path]:
+        files = [
+            path
+            for path in channel_dir.iterdir()
+            if path.is_file() and path.suffix.lower() == ".mp4" and not path.name.startswith(".")
+        ]
+        return sorted(files, key=lambda item: item.name)

@@ -1,0 +1,788 @@
+<!DOCTYPE html>
+<html lang="en" class="h-full">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="robots" content="noindex, nofollow">
+  <title>pi-auto-uploader</title>
+  <script src="https://cdn.tailwindcss.com"></script>
+  <style>
+    [x-cloak] { display: none !important; }
+    body { background:
+      radial-gradient(1200px 500px at 10% -10%, rgba(16, 185, 129, 0.14), transparent 55%),
+      radial-gradient(900px 400px at 100% 0%, rgba(56, 189, 248, 0.08), transparent 50%),
+      #09090b; }
+  </style>
+</head>
+<body class="min-h-full text-zinc-100 antialiased">
+  <p id="boot" class="px-6 py-8 text-sm text-zinc-400">Loading dashboard… If this stays, the Pi needs access to the Tailwind and Alpine CDNs.</p>
+  <div x-data="dashboard()" x-init="boot()" x-cloak class="mx-auto max-w-6xl px-4 py-6 sm:px-6">
+    <header class="flex flex-col gap-4 sm:flex-row sm:items-end sm:justify-between">
+      <div>
+        <p class="text-xs font-medium uppercase tracking-[0.18em] text-emerald-400">Raspberry Pi</p>
+        <h1 class="mt-1 text-2xl font-semibold tracking-tight">pi-auto-uploader</h1>
+        <p class="mt-1 text-sm text-zinc-400">YouTube Shorts, Google Drive archive, one upload at a time.</p>
+      </div>
+      <div class="flex flex-col items-start gap-2 sm:items-end">
+        <p class="rounded-full bg-zinc-900 px-3 py-1 text-xs text-emerald-200 ring-1 ring-white/10"
+           x-show="access.you && access.you.label"
+           x-text="'Connected as: ' + access.you.label + ' (' + access.you.ip + ')'"></p>
+        <div class="flex items-center gap-3">
+          <p class="text-xs text-zinc-500" x-text="lastRefresh ? 'Updated ' + lastRefresh : ''"></p>
+          <button type="button" @click="scan()" :disabled="scanning"
+            class="rounded-full bg-emerald-400 px-4 py-2 text-sm font-semibold text-zinc-950 transition hover:bg-emerald-300 disabled:opacity-50">
+            <span x-text="scanning ? 'Scanning…' : 'Scan Queue Now'"></span>
+          </button>
+        </div>
+      </div>
+    </header>
+
+    <div x-show="error" x-cloak class="mt-4 rounded-2xl border border-red-500/40 bg-red-500/10 px-4 py-3 text-sm text-red-100" x-text="error"></div>
+    <div x-show="notice" x-cloak class="mt-4 rounded-2xl border border-emerald-500/30 bg-emerald-500/10 px-4 py-3 text-sm text-emerald-100" x-text="notice"></div>
+    <div x-show="summary && summary.last_error" x-cloak class="mt-4 rounded-2xl border border-amber-500/40 bg-amber-500/10 px-4 py-3 text-sm text-amber-100">
+      <p class="font-medium">Needs attention</p>
+      <p class="mt-1" x-text="summary.last_error"></p>
+      <p class="mt-1 text-amber-200/80" x-show="summary.blocked_channels && summary.blocked_channels.length"
+         x-text="'Scheduled uploads paused for ' + summary.blocked_channels.join(', ') + '. Use Retry after refreshing the browser profile.'"></p>
+    </div>
+
+    <section class="mt-6 grid gap-3 sm:grid-cols-2 xl:grid-cols-4">
+      <article class="rounded-2xl border border-white/10 bg-zinc-900/80 p-4">
+        <div class="flex items-center justify-between gap-2">
+          <p class="text-xs uppercase tracking-wide text-zinc-500">MicroSD &amp; video stock</p>
+          <span x-show="summary && summary.storage.free_warning" class="rounded-full bg-red-500/20 px-2 py-0.5 text-[11px] font-medium text-red-200">Low disk</span>
+        </div>
+        <p class="mt-3 text-2xl font-semibold tabular-nums">
+          <span x-text="fmtGb(summary && summary.storage.stock_gb)"></span>
+          <span class="text-sm font-normal text-zinc-500">/ <span x-text="fmtGb(summary && summary.storage.stock_cap_gb)"></span></span>
+        </p>
+        <div class="mt-3 h-1.5 overflow-hidden rounded-full bg-zinc-800">
+          <div class="h-full rounded-full" :class="stockBarClass()" :style="'width:' + stockPercent() + '%'"></div>
+        </div>
+        <p class="mt-3 text-sm text-zinc-300"><span class="tabular-nums" x-text="fmtGb(summary && summary.storage.free_gb)"></span> free</p>
+        <p class="mt-1 text-xs text-zinc-500">
+          <span x-text="(summary ? summary.storage.queued_count : 0) + ' queued'"></span>
+          <span x-show="summary && summary.failed_count > 0" class="text-red-300" x-text="' · ' + summary.failed_count + ' failed'"></span>
+        </p>
+        <p class="mt-2 text-xs" :class="!summary ? 'text-zinc-500' : (summary.storage.ingress_open ? 'text-emerald-300' : 'text-amber-300')"
+           x-text="!summary ? 'Checking disk…' : (summary.storage.ingress_open ? 'Ingress open for Proxmox' : 'Ingress blocked — keep more than 4 GB free and stay inside the 18 GB buffer')"></p>
+      </article>
+
+      <article class="rounded-2xl border border-white/10 bg-zinc-900/80 p-4">
+        <p class="text-xs uppercase tracking-wide text-zinc-500">Uploaded today</p>
+        <p class="mt-3 text-3xl font-semibold tabular-nums" x-text="summary ? summary.uploaded_today : '—'"></p>
+        <p class="mt-2 text-xs text-zinc-500" x-text="'Across all channels · ' + (summary ? summary.timezone : 'Asia/Jakarta')"></p>
+      </article>
+
+      <article class="rounded-2xl border border-white/10 bg-zinc-900/80 p-4">
+        <p class="text-xs uppercase tracking-wide text-zinc-500">Archived to Google Drive</p>
+        <p class="mt-3 text-3xl font-semibold tabular-nums" x-text="summary ? summary.archived_count : '—'"></p>
+        <p class="mt-2 text-sm text-zinc-300"><span class="tabular-nums" x-text="fmtGb(summary && summary.archived_gb)"></span> freed from the card</p>
+        <p class="mt-1 text-xs text-zinc-500" x-show="summary && summary.pending_archive_count > 0"
+           x-text="summary.pending_archive_count + ' still waiting to move'"></p>
+      </article>
+
+      <article class="rounded-2xl border border-white/10 bg-zinc-900/80 p-4">
+        <p class="text-xs uppercase tracking-wide text-zinc-500">System status</p>
+        <div class="mt-3 flex items-center gap-2">
+          <span class="relative flex h-2.5 w-2.5">
+            <span class="absolute inline-flex h-full w-full rounded-full" :class="isActive() ? 'animate-ping bg-emerald-400 opacity-70' : ''"></span>
+            <span class="relative inline-flex h-2.5 w-2.5 rounded-full" :class="isActive() ? 'bg-emerald-400' : 'bg-zinc-500'"></span>
+          </span>
+          <p class="text-2xl font-semibold" x-text="isActive() ? 'Active' : 'Idle'"></p>
+        </div>
+        <p class="mt-2 text-sm text-zinc-300" x-text="workerDetail()"></p>
+      </article>
+    </section>
+
+    <nav class="mt-6 flex flex-wrap gap-2" role="tablist">
+      <button type="button" role="tab" @click="tab = 'queue'" :aria-selected="tab === 'queue'"
+        class="rounded-full px-4 py-2 text-sm font-medium"
+        :class="tab === 'queue' ? 'bg-zinc-100 text-zinc-950' : 'bg-zinc-900 text-zinc-400 ring-1 ring-white/10'">Video Stock</button>
+      <button type="button" role="tab" @click="tab = 'archive'" :aria-selected="tab === 'archive'"
+        class="rounded-full px-4 py-2 text-sm font-medium"
+        :class="tab === 'archive' ? 'bg-zinc-100 text-zinc-950' : 'bg-zinc-900 text-zinc-400 ring-1 ring-white/10'">Google Drive Archive</button>
+      <button type="button" role="tab" @click="tab = 'schedules'" :aria-selected="tab === 'schedules'"
+        class="rounded-full px-4 py-2 text-sm font-medium"
+        :class="tab === 'schedules' ? 'bg-zinc-100 text-zinc-950' : 'bg-zinc-900 text-zinc-400 ring-1 ring-white/10'">Upload Schedule</button>
+      <button type="button" role="tab" @click="tab = 'access'" :aria-selected="tab === 'access'"
+        class="rounded-full px-4 py-2 text-sm font-medium"
+        :class="tab === 'access' ? 'bg-zinc-100 text-zinc-950' : 'bg-zinc-900 text-zinc-400 ring-1 ring-white/10'">Access Control</button>
+    </nav>
+
+    <section x-show="tab === 'queue'" class="mt-4">
+      <div class="mb-3 flex flex-col gap-2 sm:flex-row sm:items-center sm:justify-between">
+        <label class="text-sm text-zinc-400">
+          Channel
+          <select x-model="channelFilter" @change="refreshQueue()" class="ml-2 rounded-lg border border-white/10 bg-zinc-900 px-3 py-2 text-sm text-zinc-100">
+            <option value="">All channels</option>
+            <template x-for="ch in channelOptions()" :key="ch.id">
+              <option :value="ch.id" x-text="ch.name"></option>
+            </template>
+          </select>
+        </label>
+        <p class="text-xs text-zinc-500">A new file is registered after its size stays unchanged for two scans, so a partial copy is skipped.</p>
+      </div>
+      <div class="overflow-x-auto rounded-2xl border border-white/10">
+        <table class="min-w-full text-left text-sm">
+          <thead class="bg-zinc-900/90 text-xs uppercase tracking-wide text-zinc-500">
+            <tr>
+              <th class="px-4 py-3 font-medium">File</th>
+              <th class="px-4 py-3 font-medium">Channel</th>
+              <th class="px-4 py-3 font-medium">Title</th>
+              <th class="px-4 py-3 font-medium">Size</th>
+              <th class="px-4 py-3 font-medium">Added</th>
+              <th class="px-4 py-3 font-medium">Status</th>
+              <th class="px-4 py-3 font-medium">Actions</th>
+            </tr>
+          </thead>
+          <tbody class="divide-y divide-white/5 bg-zinc-950/40">
+            <template x-for="video in queue" :key="video.id">
+              <tr>
+                <td class="px-4 py-3">
+                  <div class="flex items-center gap-3">
+                    <div class="flex h-10 w-10 shrink-0 items-center justify-center rounded-lg bg-zinc-800 text-[10px] font-semibold text-zinc-400">MP4</div>
+                    <span class="font-medium" x-text="video.filename"></span>
+                  </div>
+                </td>
+                <td class="px-4 py-3"><span class="rounded-full px-2 py-1 text-xs" :class="badge(video.channel_id)" x-text="channelName(video.channel_id)"></span></td>
+                <td class="max-w-xs px-4 py-3 text-zinc-300" x-text="video.title"></td>
+                <td class="px-4 py-3 tabular-nums" x-text="Number(video.file_size_mb).toFixed(1)"></td>
+                <td class="px-4 py-3 text-zinc-400" x-text="fmtTime(video.created_at)"></td>
+                <td class="px-4 py-3">
+                  <span class="rounded-full px-2 py-1 text-xs" :class="statusClass(video.status)" :title="video.error_message || ''" x-text="statusLabel(video.status)"></span>
+                  <p x-show="video.error_message" class="mt-1 max-w-xs text-xs text-red-300" x-text="video.error_message"></p>
+                </td>
+                <td class="px-4 py-3">
+                  <div class="flex flex-wrap gap-2">
+                    <button type="button" x-show="video.status === 'queued'" @click="uploadNow(video)" :disabled="busyId === video.id"
+                      class="rounded-lg bg-emerald-400 px-3 py-1.5 text-xs font-semibold text-zinc-950 disabled:opacity-50">Upload Now</button>
+                    <button type="button" x-show="video.status === 'failed'" @click="retry(video)" :disabled="busyId === video.id" :title="video.error_message || 'Retry'"
+                      class="rounded-lg bg-amber-300 px-3 py-1.5 text-xs font-semibold text-zinc-950 disabled:opacity-50">Retry</button>
+                    <button type="button" x-show="video.status === 'queued' || video.status === 'failed'" @click="remove(video)" :disabled="busyId === video.id"
+                      class="rounded-lg bg-zinc-800 px-3 py-1.5 text-xs text-zinc-200 ring-1 ring-white/10 disabled:opacity-50">Delete</button>
+                  </div>
+                </td>
+              </tr>
+            </template>
+            <tr x-show="queue.length === 0">
+              <td colspan="7" class="px-4 py-10 text-center text-sm text-zinc-500">No videos in the queue.</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+    </section>
+
+    <section x-show="tab === 'archive'" class="mt-4">
+      <div class="mb-3 flex flex-col gap-2 sm:flex-row">
+        <select x-model="archiveChannel" @change="refreshArchive()" class="rounded-lg border border-white/10 bg-zinc-900 px-3 py-2 text-sm">
+          <option value="">All channels</option>
+          <template x-for="ch in channelOptions()" :key="'a-' + ch.id">
+            <option :value="ch.id" x-text="ch.name"></option>
+          </template>
+        </select>
+        <input x-model="archiveQuery" @input.debounce.300ms="refreshArchive()" type="search" placeholder="Search title, filename, or Drive path"
+          class="w-full rounded-lg border border-white/10 bg-zinc-900 px-3 py-2 text-sm placeholder:text-zinc-600 sm:max-w-md">
+      </div>
+      <div class="overflow-x-auto rounded-2xl border border-white/10">
+        <table class="min-w-full text-left text-sm">
+          <thead class="bg-zinc-900/90 text-xs uppercase tracking-wide text-zinc-500">
+            <tr>
+              <th class="px-4 py-3 font-medium">Channel</th>
+              <th class="px-4 py-3 font-medium">Title</th>
+              <th class="px-4 py-3 font-medium">Freed</th>
+              <th class="px-4 py-3 font-medium">YouTube</th>
+              <th class="px-4 py-3 font-medium">Google Drive</th>
+              <th class="px-4 py-3 font-medium">Uploaded</th>
+              <th class="px-4 py-3 font-medium">Archived</th>
+              <th class="px-4 py-3 font-medium"></th>
+            </tr>
+          </thead>
+          <tbody class="divide-y divide-white/5 bg-zinc-950/40">
+            <template x-for="video in archive" :key="video.id">
+              <tr>
+                <td class="px-4 py-3"><span class="rounded-full px-2 py-1 text-xs" :class="badge(video.channel_id)" x-text="channelName(video.channel_id)"></span></td>
+                <td class="max-w-xs px-4 py-3" x-text="video.title"></td>
+                <td class="px-4 py-3 tabular-nums" x-text="Number(video.file_size_mb).toFixed(1) + ' MB'"></td>
+                <td class="px-4 py-3">
+                  <a x-show="video.platform_video_url" :href="video.platform_video_url" target="_blank" rel="noopener" class="text-emerald-300 underline" x-text="'Open'"></a>
+                  <span x-show="!video.platform_video_url" class="text-zinc-600">—</span>
+                </td>
+                <td class="max-w-xs px-4 py-3 font-mono text-xs text-zinc-400 break-all" x-text="video.gdrive_path || '—'"></td>
+                <td class="px-4 py-3 text-zinc-400" x-text="fmtTime(video.uploaded_at)"></td>
+                <td class="px-4 py-3 text-zinc-400" x-text="fmtTime(video.archived_at)"></td>
+                <td class="px-4 py-3">
+                  <button type="button" x-show="video.status === 'uploaded_pending_archive'" @click="archiveNow(video)" :disabled="busyId === video.id"
+                    class="rounded-lg bg-sky-300 px-3 py-1.5 text-xs font-semibold text-zinc-950 disabled:opacity-50">Force Archive Now</button>
+                  <p x-show="video.error_message" class="mt-1 max-w-xs text-xs text-amber-300" x-text="video.error_message"></p>
+                </td>
+              </tr>
+            </template>
+            <tr x-show="archive.length === 0">
+              <td colspan="8" class="px-4 py-10 text-center text-sm text-zinc-500">Nothing archived yet.</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+    </section>
+
+    <section x-show="tab === 'schedules'" class="mt-4">
+      <div class="mb-4 flex flex-wrap items-center gap-2">
+        <button type="button" @click="openAdd()" class="rounded-full bg-zinc-100 px-4 py-2 text-sm font-semibold text-zinc-950">Add New Channel</button>
+        <button type="button" @click="save()" :disabled="!dirty || saving" class="rounded-full bg-emerald-400 px-4 py-2 text-sm font-semibold text-zinc-950 disabled:opacity-40">Save Changes</button>
+        <button type="button" @click="discard()" :disabled="!dirty" class="rounded-full px-4 py-2 text-sm text-zinc-300 ring-1 ring-white/10 disabled:opacity-40">Discard</button>
+        <p class="text-xs text-zinc-500">Times use Asia/Jakarta. A passed slot still runs after a reboot until today's upload count catches up. Manual Upload Now does not wait for a slot.</p>
+      </div>
+      <div class="grid gap-4">
+        <template x-for="ch in channels" :key="ch.id">
+          <article class="rounded-2xl border border-white/10 bg-zinc-900/80 p-4">
+            <div class="flex flex-col gap-3 sm:flex-row sm:items-start sm:justify-between">
+              <div>
+                <input x-model="ch.name" @input="dirty = true" class="w-full bg-transparent text-lg font-semibold outline-none" aria-label="Channel name">
+                <p class="text-xs text-zinc-500"><span class="font-mono" x-text="ch.id"></span> · YouTube Shorts · <span x-text="uploadedToday(ch.id) + ' / ' + ch.max_daily_uploads + ' uploaded today'"></span></p>
+              </div>
+              <div class="flex items-center gap-3">
+                <span class="text-sm" x-text="ch.enabled ? 'Enabled' : 'Paused'"></span>
+                <button type="button" role="switch" :aria-checked="ch.enabled" @click="ch.enabled = !ch.enabled; dirty = true"
+                  class="relative h-6 w-11 rounded-full transition" :class="ch.enabled ? 'bg-emerald-400' : 'bg-zinc-700'">
+                  <span class="absolute top-0.5 left-0.5 h-5 w-5 rounded-full bg-white transition" :class="ch.enabled ? 'translate-x-5' : ''"></span>
+                </button>
+              </div>
+            </div>
+            <div class="mt-4">
+              <p class="text-xs uppercase tracking-wide text-zinc-500">Upload times</p>
+              <div class="mt-2 flex flex-wrap items-center gap-2">
+                <template x-for="time in ch.upload_times" :key="ch.id + time">
+                  <button type="button" @click="removeTime(ch, time)" class="rounded-full bg-zinc-800 px-3 py-1 text-xs text-zinc-100 ring-1 ring-white/10" x-text="time + ' ×'"></button>
+                </template>
+                <input type="time" x-model="ch._newTime" class="rounded-lg border border-white/10 bg-zinc-950 px-2 py-1 text-sm">
+                <button type="button" @click="addTime(ch)" class="rounded-lg px-2 py-1 text-xs text-emerald-300 ring-1 ring-emerald-400/40">Add</button>
+              </div>
+            </div>
+            <div class="mt-4 grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
+              <label class="text-xs text-zinc-500">Max daily uploads
+                <input type="number" min="0" max="100" x-model.number="ch.max_daily_uploads" @input="dirty = true" class="mt-1 w-full rounded-lg border border-white/10 bg-zinc-950 px-3 py-2 text-sm text-zinc-100">
+              </label>
+              <label class="text-xs text-zinc-500">Default privacy
+                <select x-model="ch.default_privacy" @change="dirty = true" class="mt-1 w-full rounded-lg border border-white/10 bg-zinc-950 px-3 py-2 text-sm">
+                  <option value="public">Public</option>
+                  <option value="unlisted">Unlisted</option>
+                  <option value="private">Private</option>
+                </select>
+              </label>
+              <label class="text-xs text-zinc-500 sm:col-span-2">Default tags
+                <input x-model="ch._tagsText" @input="dirty = true" placeholder="shorts, viral" class="mt-1 w-full rounded-lg border border-white/10 bg-zinc-950 px-3 py-2 text-sm">
+              </label>
+              <label class="text-xs text-zinc-500 sm:col-span-2 lg:col-span-3">Google Drive subfolder
+                <input x-model="ch.gdrive_folder" @input="dirty = true" class="mt-1 w-full rounded-lg border border-white/10 bg-zinc-950 px-3 py-2 font-mono text-sm">
+              </label>
+              <div class="flex items-end">
+                <button type="button" @click="removeChannel(ch.id)" class="rounded-lg px-3 py-2 text-xs text-red-300 ring-1 ring-red-400/30">Remove channel</button>
+              </div>
+            </div>
+          </article>
+        </template>
+        <p x-show="channels.length === 0" class="rounded-2xl border border-dashed border-white/10 px-4 py-10 text-center text-sm text-zinc-500">No channels yet.</p>
+      </div>
+    </section>
+
+    <section x-show="tab === 'access'" class="mt-4">
+      <div class="mb-4 flex flex-wrap items-center gap-2">
+        <button type="button" @click="saveAccess()" :disabled="!accessDirty || accessSaving" class="rounded-full bg-emerald-400 px-4 py-2 text-sm font-semibold text-zinc-950 disabled:opacity-40">Save whitelist</button>
+        <button type="button" @click="discardAccess()" :disabled="!accessDirty" class="rounded-full px-4 py-2 text-sm text-zinc-300 ring-1 ring-white/10 disabled:opacity-40">Discard</button>
+        <p class="text-xs text-zinc-500">Only these addresses can open the dashboard, change the schedule, or send videos. A change applies on the next request.</p>
+      </div>
+      <div class="overflow-hidden rounded-2xl border border-white/10 bg-zinc-900/80">
+        <table class="min-w-full text-left text-sm">
+          <thead class="text-xs uppercase tracking-wide text-zinc-500">
+            <tr>
+              <th class="px-4 py-3 font-medium">Name</th>
+              <th class="px-4 py-3 font-medium">IP address</th>
+              <th class="px-4 py-3 font-medium">Status</th>
+              <th class="px-4 py-3"></th>
+            </tr>
+          </thead>
+          <tbody>
+            <template x-for="entry in access.entries" :key="entry._key">
+              <tr class="border-t border-white/5">
+                <td class="px-4 py-3">
+                  <input x-model="entry.label" @input="accessDirty = true" class="w-full rounded-lg border border-white/10 bg-zinc-950 px-3 py-2 text-sm" :aria-label="'Name for ' + entry.ip">
+                </td>
+                <td class="px-4 py-3">
+                  <input x-model="entry.ip" @input="accessDirty = true; entry.active = looksLikeIp(entry.ip)" :readonly="entry.protected" class="w-full rounded-lg border border-white/10 bg-zinc-950 px-3 py-2 font-mono text-sm read-only:text-zinc-400" :aria-label="'IP ' + entry.ip">
+                </td>
+                <td class="px-4 py-3 text-xs" :class="entry.active ? 'text-emerald-300' : 'text-amber-300'" x-text="entry.active ? (entry.protected ? 'Allowed · locked' : 'Allowed') : 'Ignored until this is a real IP'"></td>
+                <td class="px-4 py-3 text-right">
+                  <button type="button" @click="removeAccess(entry)" :disabled="entry.protected" class="rounded-lg px-3 py-2 text-xs text-red-300 ring-1 ring-red-400/30 disabled:opacity-30">Remove</button>
+                </td>
+              </tr>
+            </template>
+            <tr x-show="access.entries.length === 0">
+              <td colspan="4" class="px-4 py-8 text-center text-sm text-zinc-500">No addresses loaded.</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+      <form class="mt-4 grid gap-3 rounded-2xl border border-white/10 bg-zinc-900/80 p-4 sm:grid-cols-[1fr_1fr_auto] sm:items-end" @submit.prevent="addAccess()">
+        <label class="text-xs text-zinc-500">Name
+          <input x-model="newAccess.name" required maxlength="80" class="mt-1 w-full rounded-lg border border-white/10 bg-zinc-950 px-3 py-2 text-sm" placeholder="Gani">
+        </label>
+        <label class="text-xs text-zinc-500">IP address
+          <input x-model="newAccess.ip" required class="mt-1 w-full rounded-lg border border-white/10 bg-zinc-950 px-3 py-2 font-mono text-sm" placeholder="100.x.x.x">
+        </label>
+        <button type="submit" class="rounded-full bg-zinc-100 px-4 py-2 text-sm font-semibold text-zinc-950">Add IP</button>
+      </form>
+    </section>
+
+    <div x-show="showAdd" x-cloak class="fixed inset-0 z-20 flex items-end justify-center bg-black/70 p-4 sm:items-center" @click.self="showAdd = false">
+      <form class="w-full max-w-lg rounded-2xl border border-white/10 bg-zinc-900 p-5" @submit.prevent="addChannel()">
+        <h2 class="text-lg font-semibold">Add New Channel</h2>
+        <div class="mt-4 grid gap-3">
+          <label class="text-xs text-zinc-500">Channel id
+            <input x-model="newChannel.id" required pattern="[A-Za-z0-9][A-Za-z0-9_-]{0,63}" class="mt-1 w-full rounded-lg border border-white/10 bg-zinc-950 px-3 py-2 text-sm" placeholder="ichikiwir_id">
+          </label>
+          <label class="text-xs text-zinc-500">Display name
+            <input x-model="newChannel.name" required class="mt-1 w-full rounded-lg border border-white/10 bg-zinc-950 px-3 py-2 text-sm">
+          </label>
+          <label class="text-xs text-zinc-500">Platform
+            <select x-model="newChannel.platform" class="mt-1 w-full rounded-lg border border-white/10 bg-zinc-950 px-3 py-2 text-sm">
+              <option value="youtube_shorts">YouTube Shorts</option>
+            </select>
+          </label>
+          <label class="text-xs text-zinc-500">Google Drive subfolder
+            <input x-model="newChannel.gdrive_folder" class="mt-1 w-full rounded-lg border border-white/10 bg-zinc-950 px-3 py-2 font-mono text-sm" placeholder="Shorts_Archive/Channel">
+          </label>
+        </div>
+        <div class="mt-5 flex justify-end gap-2">
+          <button type="button" @click="showAdd = false" class="rounded-full px-4 py-2 text-sm text-zinc-300">Cancel</button>
+          <button type="submit" class="rounded-full bg-emerald-400 px-4 py-2 text-sm font-semibold text-zinc-950">Add</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <script>
+    function dashboard() {
+      return {
+        tab: 'queue',
+        summary: null,
+        queue: [],
+        archive: [],
+        channels: [],
+        dirty: false,
+        channelFilter: '',
+        archiveChannel: '',
+        archiveQuery: '',
+        scanning: false,
+        saving: false,
+        access: { you: null, entries: [] },
+        accessDirty: false,
+        accessSaving: false,
+        newAccess: { ip: '', name: '' },
+        busyId: null,
+        error: '',
+        notice: '',
+        lastRefresh: '',
+        showAdd: false,
+        newChannel: blankChannel(),
+        _timers: [],
+        boot() {
+          const node = document.getElementById('boot');
+          if (node) node.remove();
+          this.init();
+        },
+        async init() {
+          window.addEventListener('beforeunload', (event) => {
+            if (!this.dirty && !this.accessDirty) return;
+            event.preventDefault();
+            event.returnValue = '';
+          });
+          await this.refreshAll();
+          this._timers.push(setInterval(() => this.refreshSummary(), 5000));
+          this._timers.push(setInterval(() => this.refreshVisible(), 5000));
+        },
+        async refreshAll() {
+          await Promise.all([this.refreshSummary(), this.refreshQueue(), this.refreshArchive(), this.refreshChannels(), this.refreshAccess()]);
+        },
+        async refreshSummary() {
+          try {
+            const res = await fetch('/api/summary', { cache: 'no-store' });
+            if (!res.ok) return;
+            this.summary = await res.json();
+            this.lastRefresh = fmtTime(new Date().toISOString());
+          } catch (err) {
+            this.error = 'Dashboard lost contact with the Pi.';
+          }
+        },
+        async refreshVisible() {
+          if (this.tab === 'queue') await this.refreshQueue();
+          if (this.tab === 'archive') await this.refreshArchive();
+          if (this.tab === 'schedules' && !this.dirty) await this.refreshChannels();
+          if (this.tab === 'access' && !this.accessDirty) await this.refreshAccess();
+        },
+        async refreshQueue() {
+          const params = new URLSearchParams({ view: 'queue' });
+          if (this.channelFilter) params.set('channel_id', this.channelFilter);
+          this.queue = await this.loadVideos(params);
+        },
+        async refreshArchive() {
+          const params = new URLSearchParams({ view: 'archive' });
+          if (this.archiveChannel) params.set('channel_id', this.archiveChannel);
+          if (this.archiveQuery.trim()) params.set('q', this.archiveQuery.trim());
+          this.archive = await this.loadVideos(params);
+        },
+        async loadVideos(params) {
+          const res = await fetch('/api/videos?' + params.toString(), { cache: 'no-store' });
+          if (!res.ok) return [];
+          const body = await res.json();
+          return body.videos || [];
+        },
+        async refreshChannels() {
+          const res = await fetch('/api/channels', { cache: 'no-store' });
+          if (!res.ok) return;
+          const body = await res.json();
+          this.channels = (body.channels || []).map(hydrate);
+        },
+        async refreshAccess() {
+          const res = await fetch('/api/allowed-ips', { cache: 'no-store' });
+          if (!res.ok) return;
+          const body = await res.json();
+          this.access = {
+            you: body.you || null,
+            entries: (body.entries || []).map((entry, index) => ({
+              ...entry,
+              originalIp: entry.ip,
+              _key: entry.ip + ':' + index
+            }))
+          };
+          this.accessDirty = false;
+        },
+        addAccess() {
+          const ip = this.newAccess.ip.trim();
+          const label = this.newAccess.name.trim();
+          if (!label) {
+            this.error = 'A name is required.';
+            return;
+          }
+          if (!looksLikeIp(ip)) {
+            this.error = 'Enter a valid IPv4 or IPv6 address.';
+            return;
+          }
+          if (this.access.entries.some((entry) => entry.ip === ip)) {
+            this.error = 'That IP is already on the list.';
+            return;
+          }
+          this.access.entries.push({ ip: ip, label: label, active: true, protected: false, _key: 'new-' + Date.now() });
+          this.newAccess = { ip: '', name: '' };
+          this.accessDirty = true;
+          this.error = '';
+        },
+        removeAccess(entry) {
+          if (entry.protected) return;
+          this.access.entries = this.access.entries.filter((item) => item !== entry);
+          this.accessDirty = true;
+        },
+        async saveAccess() {
+          this.accessSaving = true;
+          this.error = '';
+          const allowed = {};
+          for (const entry of this.access.entries) {
+            const ip = String(entry.ip || '').trim();
+            const label = String(entry.label || '').trim();
+            if (!label) {
+              this.error = 'Every address needs a name.';
+              this.accessSaving = false;
+              return;
+            }
+            if (!looksLikeIp(ip) && ip !== entry.originalIp) {
+              this.error = ip + ' is not a real IP. Replace it or remove that row before saving.';
+              this.accessSaving = false;
+              return;
+            }
+            allowed[ip] = label;
+          }
+          try {
+            const res = await fetch('/api/allowed-ips', {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ allowed_ips: allowed })
+            });
+            if (!res.ok) throw new Error(await readError(res));
+            const body = await res.json();
+            this.access = {
+              you: body.you || null,
+              entries: (body.entries || []).map((entry, index) => ({
+              ...entry,
+              originalIp: entry.ip,
+              _key: entry.ip + ':' + index
+            }))
+            };
+            this.accessDirty = false;
+            this.notice = 'Whitelist saved.';
+          } catch (err) {
+            this.error = err.message || 'Could not save the whitelist';
+          } finally {
+            this.accessSaving = false;
+          }
+        },
+        async discardAccess() {
+          this.accessDirty = false;
+          this.error = '';
+          await this.refreshAccess();
+        },
+        async scan() {
+          this.scanning = true;
+          this.error = '';
+          try {
+            const res = await fetch('/api/scan', { method: 'POST' });
+            if (!res.ok) throw new Error(await readError(res));
+            const body = await res.json();
+            this.notice = body.registered ? body.registered + ' new video(s) registered.' : 'Queue scanned.';
+            await this.refreshSummary();
+            await this.refreshQueue();
+          } catch (err) {
+            this.error = err.message || 'Scan failed';
+          } finally {
+            this.scanning = false;
+          }
+        },
+        async uploadNow(video) { await this.act('/api/videos/' + video.id + '/upload', video.id); },
+        async retry(video) { await this.act('/api/videos/' + video.id + '/retry', video.id); },
+        async archiveNow(video) { await this.act('/api/videos/' + video.id + '/archive', video.id); },
+        async remove(video) {
+          if (!confirm('Delete ' + video.filename + ' from the Pi?')) return;
+          await this.act('/api/videos/' + video.id, video.id, 'DELETE');
+        },
+        async act(url, id, method) {
+          this.busyId = id;
+          this.error = '';
+          try {
+            const res = await fetch(url, { method: method || 'POST' });
+            if (!res.ok) throw new Error(await readError(res));
+            this.notice = 'Updated.';
+            await this.refreshSummary();
+            await this.refreshQueue();
+            await this.refreshArchive();
+          } catch (err) {
+            this.error = err.message || 'Request failed';
+          } finally {
+            this.busyId = null;
+          }
+        },
+        async save() {
+          this.saving = true;
+          this.error = '';
+          const payload = {
+            channels: this.channels.map((ch) => ({
+              id: ch.id.trim(),
+              name: ch.name.trim(),
+              platform: ch.platform,
+              enabled: !!ch.enabled,
+              upload_times: ch.upload_times,
+              max_daily_uploads: Number(ch.max_daily_uploads),
+              default_privacy: ch.default_privacy,
+              default_tags: (ch._tagsText || '').split(',').map((item) => item.trim()).filter(Boolean),
+              gdrive_folder: (ch.gdrive_folder || '').trim()
+            }))
+          };
+          try {
+            const res = await fetch('/api/channels', {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify(payload)
+            });
+            if (!res.ok) throw new Error(await readError(res));
+            const body = await res.json();
+            this.channels = (body.channels || []).map(hydrate);
+            this.dirty = false;
+            this.notice = 'Schedule saved.';
+            await this.refreshSummary();
+          } catch (err) {
+            this.error = err.message || 'Could not save the schedule';
+          } finally {
+            this.saving = false;
+          }
+        },
+        async discard() {
+          this.dirty = false;
+          this.error = '';
+          await this.refreshChannels();
+        },
+        openAdd() {
+          this.newChannel = blankChannel();
+          this.showAdd = true;
+        },
+        addChannel() {
+          const id = this.newChannel.id.trim();
+          if (!/^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/.test(id)) {
+            this.error = 'Channel id must use letters, numbers, underscore, or hyphen.';
+            return;
+          }
+          if (this.channels.some((ch) => ch.id === id)) {
+            this.error = 'That channel id already exists.';
+            return;
+          }
+          this.channels.push(hydrate({
+            id: id,
+            name: this.newChannel.name.trim(),
+            platform: 'youtube_shorts',
+            enabled: true,
+            upload_times: ['09:00', '14:00', '19:30'],
+            max_daily_uploads: 3,
+            default_privacy: 'public',
+            default_tags: ['shorts'],
+            gdrive_folder: (this.newChannel.gdrive_folder || '').trim()
+          }));
+          this.showAdd = false;
+          this.dirty = true;
+          this.error = '';
+        },
+        removeChannel(id) {
+          if (!confirm('Remove ' + id + ' from the schedule? Files already on the Pi stay in the queue.')) return;
+          this.channels = this.channels.filter((ch) => ch.id !== id);
+          this.dirty = true;
+        },
+        addTime(ch) {
+          const value = (ch._newTime || '').trim();
+          if (!/^([01]\d|2[0-3]):[0-5]\d$/.test(value)) {
+            this.error = 'Use a 24-hour time, for example 09:00.';
+            return;
+          }
+          if (!ch.upload_times.includes(value)) ch.upload_times.push(value);
+          ch.upload_times.sort();
+          ch._newTime = '';
+          this.dirty = true;
+          this.error = '';
+        },
+        removeTime(ch, time) {
+          ch.upload_times = ch.upload_times.filter((item) => item !== time);
+          this.dirty = true;
+        },
+        channelOptions() {
+          const map = new Map();
+          for (const ch of (this.summary && this.summary.channels) || []) map.set(ch.id, ch.name);
+          for (const ch of this.channels) map.set(ch.id, ch.name);
+          for (const video of this.queue.concat(this.archive)) {
+            if (!map.has(video.channel_id)) map.set(video.channel_id, video.channel_id);
+          }
+          return Array.from(map, ([id, name]) => ({ id, name }));
+        },
+        channelName(id) {
+          const found = this.channelOptions().find((ch) => ch.id === id);
+          return found ? found.name : id;
+        },
+        uploadedToday(id) {
+          const rows = (this.summary && this.summary.channels) || [];
+          const found = rows.find((ch) => ch.id === id);
+          return found ? found.uploaded_today : 0;
+        },
+        isActive() {
+          return !!this.summary && this.summary.worker_status && this.summary.worker_status !== 'idle';
+        },
+        workerDetail() {
+          if (!this.summary || !this.isActive()) return 'Scheduler is watching the queue.';
+          if (this.summary.worker_status === 'archiving') return this.summary.worker_detail || 'Moving a video to Google Drive.';
+          return this.summary.worker_detail || 'Uploading one video.';
+        },
+        stockPercent() {
+          if (!this.summary) return 0;
+          const cap = Number(this.summary.storage.stock_cap_gb) || 1;
+          return Math.max(0, Math.min(100, Math.round((Number(this.summary.storage.stock_gb) / cap) * 100)));
+        },
+        stockBarClass() {
+          if (!this.summary) return 'bg-emerald-400';
+          if (this.summary.storage.stock_warning || this.summary.storage.free_warning) return 'bg-red-400';
+          if (this.stockPercent() >= 80) return 'bg-amber-300';
+          return 'bg-emerald-400';
+        },
+        badge(id) {
+          const palette = [
+            'bg-emerald-500/15 text-emerald-200',
+            'bg-sky-500/15 text-sky-200',
+            'bg-violet-500/15 text-violet-200',
+            'bg-amber-500/15 text-amber-200'
+          ];
+          let total = 0;
+          for (const char of String(id)) total += char.charCodeAt(0);
+          return palette[total % palette.length];
+        },
+        statusClass(status) {
+          if (status === 'queued') return 'bg-sky-500/15 text-sky-200';
+          if (status === 'uploading') return 'bg-amber-500/20 text-amber-100';
+          if (status === 'failed') return 'bg-red-500/20 text-red-100';
+          if (status === 'uploaded_pending_archive') return 'bg-orange-500/20 text-orange-100';
+          return 'bg-emerald-500/15 text-emerald-100';
+        },
+        statusLabel(status) {
+          const labels = {
+            queued: 'Queued',
+            uploading: 'Uploading',
+            failed: 'Failed',
+            uploaded_pending_archive: 'Pending archive',
+            archived: 'Archived'
+          };
+          return labels[status] || status;
+        }
+      };
+    }
+
+    function looksLikeIp(value) {
+      const text = String(value || '').trim();
+      if (/^(\d{1,3}\.){3}\d{1,3}$/.test(text)) {
+        return text.split('.').every((part) => Number(part) <= 255);
+      }
+      return text.includes(':') && /^[0-9a-fA-F:]+$/.test(text) && text.length <= 45;
+    }
+
+    function blankChannel() {
+      return { id: '', name: '', platform: 'youtube_shorts', gdrive_folder: 'Shorts_Archive/' };
+    }
+
+    function hydrate(ch) {
+      return {
+        id: ch.id,
+        name: ch.name,
+        platform: ch.platform || 'youtube_shorts',
+        enabled: !!ch.enabled,
+        upload_times: (ch.upload_times || []).slice(),
+        max_daily_uploads: ch.max_daily_uploads,
+        default_privacy: ch.default_privacy || 'public',
+        default_tags: (ch.default_tags || []).slice(),
+        gdrive_folder: ch.gdrive_folder || '',
+        _newTime: '',
+        _tagsText: (ch.default_tags || []).join(', ')
+      };
+    }
+
+    function fmtGb(value) {
+      if (value === null || value === undefined || Number.isNaN(Number(value))) return '—';
+      return Number(value).toFixed(1) + ' GB';
+    }
+
+    function fmtTime(iso) {
+      if (!iso) return '—';
+      const date = new Date(iso);
+      if (Number.isNaN(date.getTime())) return iso;
+      return new Intl.DateTimeFormat('en-GB', {
+        timeZone: 'Asia/Jakarta',
+        day: '2-digit',
+        month: 'short',
+        hour: '2-digit',
+        minute: '2-digit'
+      }).format(date);
+    }
+
+    async function readError(res) {
+      try {
+        const body = await res.json();
+        if (!body || !body.detail) return res.statusText;
+        if (typeof body.detail === 'string') return body.detail;
+        return JSON.stringify(body.detail);
+      } catch (err) {
+        return res.statusText;
+      }
+    }
+  </script>
+  <script defer src="https://cdn.jsdelivr.net/npm/alpinejs@3.14.9/dist/cdn.min.js"></script>
+</body>
+</html>

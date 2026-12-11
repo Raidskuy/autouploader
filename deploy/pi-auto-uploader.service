@@ -1,0 +1,22 @@
+[Unit]
+Description=pi-auto-uploader (YouTube Shorts queue, Google Drive archive, dashboard)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=raidskuy-pi
+Group=raidskuy-pi
+WorkingDirectory=/home/raidskuy-pi/pi-auto-uploader
+Environment=PYTHONUNBUFFERED=1
+Environment=PYTHONUTF8=1
+Environment=TMPDIR=/tmp
+EnvironmentFile=-/home/raidskuy-pi/pi-auto-uploader/.env
+ExecStart=/home/raidskuy-pi/pi-auto-uploader/.venv/bin/python main.py
+Restart=always
+RestartSec=5
+TimeoutStopSec=30
+KillSignal=SIGINT
+
+[Install]
+WantedBy=multi-user.target
