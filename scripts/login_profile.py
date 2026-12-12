@@ -24,6 +24,7 @@ from uploaders.base import (
     persistent_context_options,
     profile_is_ready,
 )
+from uploaders.youtube_shorts import channel_base_url, save_channel_studio_url
 
 PI_PROFILES = "raidskuy-pi@100.108.2.49:/home/raidskuy-pi/pi-auto-uploader/profiles/"
 
@@ -46,15 +47,15 @@ async def _login(channel_id: str) -> None:
 
     print(f"Opening YouTube Studio for channel {channel_id}.")
     print("1. Sign in to the Google account that owns this channel.")
-    print("2. If the account has several channels, switch to the right one.")
-    print("3. Wait until YouTube Studio finishes loading.")
+    print("2. If the account has several channels, switch to this Brand Channel.")
+    print("3. Wait until the address bar contains studio.youtube.com/channel/UC...")
     print("4. Come back to this terminal and press Enter to save the profile.")
     async with async_playwright() as playwright:
         context = await _launch_login_context(playwright, settings, profile)
         await context.add_init_script(WEBDRIVER_INIT_SCRIPT)
         page = context.pages[0] if context.pages else await context.new_page()
         await page.goto("https://studio.youtube.com/", wait_until="domcontentloaded")
-        await asyncio.get_running_loop().run_in_executor(None, sys.stdin.readline)
+        studio_url = await _wait_for_brand_channel(page)
         state_path = profile / "storage_state.json"
         export_error = None
         try:
@@ -65,10 +66,14 @@ async def _login(channel_id: str) -> None:
             await context.close()
         if export_error is not None or not state_path.is_file():
             raise SystemExit(f"Could not export storage_state.json: {export_error or 'file missing'}")
+        saved = save_channel_studio_url(profile, studio_url)
+        if not saved:
+            raise SystemExit(f"Studio URL has no Brand Channel id: {studio_url}")
 
     if not profile_is_ready(profile):
         raise SystemExit("Chromium did not write a profile. Sign in again and press Enter only after Studio loads.")
     print(f"Profile saved: {profile}")
+    print(f"Brand Channel URL saved: {profile / 'channel_meta.json'}")
     print(f"Decrypted session saved: {profile / 'storage_state.json'}")
     print("Copy the whole profile folder to the Pi. storage_state.json is what Linux can read;")
     print("the Cookies database from Windows Chrome stays encrypted with DPAPI.")
@@ -95,6 +100,21 @@ def _windows_chrome_installed() -> bool:
         except OSError:
             continue
     return False
+
+
+async def _wait_for_brand_channel(page) -> str:
+    loop = asyncio.get_running_loop()
+    while True:
+        await loop.run_in_executor(None, sys.stdin.readline)
+        try:
+            studio_url = page.url
+        except Exception as exc:
+            raise SystemExit(f"Studio page is gone: {exc}") from exc
+        if channel_base_url(studio_url):
+            print(f"Brand Channel page: {channel_base_url(studio_url)}")
+            return studio_url
+        print(f"Current page: {studio_url}")
+        print("Switch to the Brand Channel until the address contains /channel/UC..., then press Enter again.")
 
 
 async def _launch_login_context(playwright, settings, profile):

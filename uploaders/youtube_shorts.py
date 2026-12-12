@@ -80,23 +80,16 @@ class YouTubeShortsUploader(BaseUploader):
                 await extra.close()
             try:
                 step = "open-studio"
-                await page.goto(
-                    "https://studio.youtube.com/",
-                    wait_until="domcontentloaded",
-                    timeout=90_000,
-                )
-                await page.wait_for_timeout(1500)
+                upload_url = brand_upload_url(profile_dir)
+                logger.info("Opening Brand Channel upload page {}", upload_url)
+                await page.goto(upload_url, wait_until="domcontentloaded", timeout=90_000)
+                await self._wait_studio_ready(page)
                 self._raise_if_login(page, channel)
                 await self._dismiss_studio_overlays(page)
 
                 step = "open-upload"
-                if not await self._open_upload_dialog(page):
-                    await page.goto(
-                        "https://www.youtube.com/upload",
-                        wait_until="domcontentloaded",
-                        timeout=90_000,
-                    )
-                    self._raise_if_login(page, channel)
+                if not await self._ensure_upload_dialog(page):
+                    raise UploadStepError("open-upload", "YouTube Studio upload dialog did not open")
 
                 step = "choose-file"
                 await self._choose_file(page, path)
@@ -197,33 +190,38 @@ class YouTubeShortsUploader(BaseUploader):
                 f"The scheduler will keep running."
             )
 
+    async def _wait_studio_ready(self, page) -> None:
+        app_seen = False
+        try:
+            await page.locator("ytcp-app").first.wait_for(state="attached", timeout=45_000)
+            app_seen = True
+        except Exception:
+            logger.info("ytcp-app was not attached; waiting for network idle")
+        if not app_seen:
+            try:
+                await page.wait_for_load_state("networkidle", timeout=20_000)
+            except Exception:
+                logger.warning("Studio did not finish loading")
+        await page.wait_for_timeout(1500)
+
     async def _dismiss_studio_overlays(self, page) -> None:
-        """Close welcome or announcement dialogs that cover the Create button."""
-        dialogs = page.locator(
-            "ytcp-warm-welcome-dialog, ytcp-system-message-dialog, ytcp-dialog, tp-yt-paper-dialog"
-        )
+        """Close welcome dialogs without closing the upload dialog."""
         buttons = page.get_by_role("button", name=_DISMISS_RE)
         for _ in range(4):
-            try:
-                count = await dialogs.count()
-                visible = False
-                for index in range(min(count, 4)):
-                    if await dialogs.nth(index).is_visible():
-                        visible = True
-                        break
-                if not visible:
-                    return
-            except Exception:
-                return
             clicked = False
             try:
                 button_count = await buttons.count()
             except Exception:
-                button_count = 0
-            for index in range(min(button_count, 5)):
+                return
+            for index in range(min(button_count, 6)):
                 button = buttons.nth(index)
                 try:
                     if not await button.is_visible():
+                        continue
+                    inside_upload = await button.evaluate(
+                        "(el) => !!el.closest('ytcp-uploads-dialog, ytcp-uploads-file-picker')"
+                    )
+                    if inside_upload:
                         continue
                     await button.click(timeout=2_000)
                     clicked = True
@@ -234,66 +232,80 @@ class YouTubeShortsUploader(BaseUploader):
             if clicked:
                 continue
             try:
+                upload = page.locator("ytcp-uploads-dialog").first
+                if await upload.count() and await upload.is_visible():
+                    return
+            except Exception:
+                return
+            try:
+                backdrop = page.locator("tp-yt-iron-overlay-backdrop.opened").first
+                if not await backdrop.count() or not await backdrop.is_visible():
+                    return
                 await page.keyboard.press("Escape")
                 await page.wait_for_timeout(400)
             except Exception:
                 return
 
-    async def _open_upload_dialog(self, page) -> bool:
-        if await self._click_create_upload(page):
-            return True
-        target = _channel_upload_url(page.url)
-        if not target:
-            logger.warning("Create → Upload videos was not clickable; opening /upload instead")
-            return False
-        logger.warning("Upload dialog did not open; navigating to {}", target)
+    async def _ensure_upload_dialog(self, page) -> bool:
+        for attempt in range(1, 4):
+            await self._dismiss_studio_overlays(page)
+            if await self._upload_surface_present(page):
+                return True
+            logger.info("Upload dialog missing at {} (attempt {}/3)", page.url, attempt)
+            await self._click_create_upload(page)
+        return await self._upload_surface_present(page)
+
+    async def _upload_surface_present(self, page) -> bool:
         try:
-            await page.goto(target, wait_until="domcontentloaded", timeout=90_000)
-            await page.locator("ytcp-uploads-dialog, input[type='file']").first.wait_for(
-                state="attached",
-                timeout=30_000,
-            )
-            return True
-        except Exception as exc:
-            logger.warning("Direct upload URL failed ({}). Opening /upload instead", exc)
+            if await page.locator("ytcp-uploads-file-picker").count():
+                return True
+            return bool(await page.locator("ytcp-uploads-dialog").count())
+        except Exception:
             return False
 
     async def _click_create_upload(self, page) -> bool:
         try:
             create = page.locator("#create-icon").first
             try:
-                await create.wait_for(state="visible", timeout=45_000)
+                await create.wait_for(state="visible", timeout=12_000)
             except Exception:
                 create = page.get_by_role("button", name=_CREATE_RE).first
-                await create.wait_for(state="visible", timeout=20_000)
+                await create.wait_for(state="visible", timeout=8_000)
             await create.click()
+            await page.wait_for_timeout(1500)
             named = page.locator("tp-yt-paper-item, ytcp-text-menu-item").filter(
                 has_text=_UPLOAD_ITEM_RE
             ).first
             item = page.locator("#text-item-0").first
             try:
-                await named.wait_for(state="visible", timeout=15_000)
+                await named.wait_for(state="visible", timeout=8_000)
                 await named.click()
             except Exception:
-                await item.wait_for(state="visible", timeout=10_000)
+                await item.wait_for(state="visible", timeout=8_000)
                 await item.click()
-            await page.locator("ytcp-uploads-dialog").first.wait_for(state="attached", timeout=25_000)
+            try:
+                await page.locator("ytcp-uploads-dialog, ytcp-uploads-file-picker").first.wait_for(
+                    state="attached",
+                    timeout=12_000,
+                )
+            except Exception:
+                return False
             return True
         except Exception as exc:
             logger.warning("Create → Upload videos was not clickable: {}", exc)
             return False
 
     async def _choose_file(self, page, video_path: Path) -> None:
-        file_input = page.locator("input[type='file']").first
+        file_input = page.locator("ytcp-uploads-file-picker input[type='file']").first
         try:
-            await file_input.wait_for(state="attached", timeout=60_000)
+            await file_input.wait_for(state="attached", timeout=10_000)
             await file_input.set_input_files(str(video_path))
             return
         except Exception as exc:
             logger.warning("Hidden file input was not attached ({}); opening Select files", exc)
-        button = page.locator("ytcp-uploads-file-picker").get_by_role("button", name=_FILE_BUTTON_RE).first
+        button = page.locator("#select-files-button").first
         if not await button.count():
-            button = page.locator("ytcp-uploads-file-picker").get_by_text(_FILE_BUTTON_RE).first
+            button = page.locator("ytcp-uploads-file-picker").get_by_role("button", name=_FILE_BUTTON_RE).first
         if not await button.count():
             raise UploadStepError("choose-file", "Could not attach the video file: Select files button was not found")
         try:
@@ -636,15 +648,75 @@ async def _replace_text(page, locator, text: str) -> None:
         await page.keyboard.insert_text(text)
 
 
-def _channel_upload_url(page_url: str) -> str | None:
-    base = page_url.split("?", 1)[0].rstrip("/")
-    if "/channel/" not in base:
+_CHANNEL_URL_RE = re.compile(r"https://studio\.youtube\.com/channel/(UC[\w-]{10,})")
+
+
+def channel_base_url(page_url: str) -> str | None:
+    match = _CHANNEL_URL_RE.search(page_url or "")
+    if not match:
         return None
-    for suffix in ("/videos/upload", "/videos"):
-        if base.endswith(suffix):
-            base = base[: -len(suffix)]
-            break
-    return f"{base}/videos/upload?d=ud"
+    return f"https://studio.youtube.com/channel/{match.group(1)}"
+
+
+def save_channel_studio_url(profile_dir: Path, page_url: str) -> str | None:
+    """Remember the Brand Channel Studio URL captured after login."""
+    base = channel_base_url(page_url)
+    if not base:
+        return None
+    profile_dir.mkdir(parents=True, exist_ok=True)
+    meta_path = profile_dir / "channel_meta.json"
+    meta_path.write_text(json.dumps({"studio_url": base}, indent=2) + "\n", encoding="utf-8")
+    state_path = profile_dir / "storage_state.json"
+    if state_path.is_file():
+        try:
+            state = json.loads(state_path.read_text(encoding="utf-8"))
+            if isinstance(state, dict):
+                state["studio_url"] = base
+                state_path.write_text(json.dumps(state), encoding="utf-8")
+        except (OSError, json.JSONDecodeError) as exc:
+            logger.warning("Could not store studio_url in {}: {}", state_path.name, exc)
+    return base
+
+
+def brand_upload_url(profile_dir: Path) -> str:
+    base = _read_channel_base(profile_dir)
+    if base:
+        return f"{base}/videos/upload?d=ud"
+    logger.warning(
+        "No Brand Channel URL in {}. Uploads open the Studio home until you log in again.",
+        profile_dir.name,
+    )
+    return "https://studio.youtube.com/"
+
+
+def _read_channel_base(profile_dir: Path) -> str | None:
+    meta_path = profile_dir / "channel_meta.json"
+    if meta_path.is_file():
+        try:
+            meta = json.loads(meta_path.read_text(encoding="utf-8"))
+            if isinstance(meta, dict):
+                found = channel_base_url(str(meta.get("studio_url") or ""))
+                if found:
+                    return found
+        except (OSError, json.JSONDecodeError) as exc:
+            logger.warning("Could not read {}: {}", meta_path.name, exc)
+    state_path = profile_dir / "storage_state.json"
+    if not state_path.is_file():
+        return None
+    try:
+        raw = state_path.read_text(encoding="utf-8")
+    except OSError as exc:
+        logger.warning("Could not read {}: {}", state_path.name, exc)
+        return None
+    try:
+        state = json.loads(raw)
+    except json.JSONDecodeError:
+        state = None
+    if isinstance(state, dict):
+        found = channel_base_url(str(state.get("studio_url") or ""))
+        if found:
+            return found
+    return channel_base_url(raw)
 
 
 def _parse_publish_at(value: str | None) -> datetime | None:
