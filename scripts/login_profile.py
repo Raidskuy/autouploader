@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import json
 import os
 import sys
 from pathlib import Path
@@ -56,6 +57,11 @@ async def _login(channel_id: str) -> None:
         page = context.pages[0] if context.pages else await context.new_page()
         await page.goto("https://studio.youtube.com/", wait_until="domcontentloaded")
         studio_url = await _wait_for_brand_channel(page)
+        meta_path = profile / "channel_meta.json"
+        meta_path.write_text(
+            json.dumps({"studio_url": studio_url}, indent=2) + "\n",
+            encoding="utf-8",
+        )
         state_path = profile / "storage_state.json"
         export_error = None
         try:

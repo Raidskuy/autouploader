@@ -23,7 +23,6 @@ from core.queue_scanner import (
     read_sidecar,
 )
 from uploaders.base import (
-    WEBDRIVER_INIT_SCRIPT,
     BaseUploader,
     ContentBlockedError,
     SessionExpiredError,
@@ -42,6 +41,11 @@ _DISMISS_RE = re.compile(r"^(Close|Dismiss|Got it|Continue|Tutup|Mengerti|Lanjut
 _CREATE_RE = re.compile(r"^(Create|Buat)$", re.I)
 _UPLOAD_ITEM_RE = re.compile(r"Upload videos?|Unggah video", re.I)
 _FILE_BUTTON_RE = re.compile(r"Select files|Pilih file", re.I)
+_DESKTOP_CHROME_UA = (
+    "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
+    "(KHTML, like Gecko) Chrome/136.0.0.0 Safari/537.36"
+)
+_FILE_INPUT = "ytcp-uploads-file-picker input[type='file'], input[type='file']"
 
 
 class YouTubeShortsUploader(BaseUploader):
@@ -65,15 +69,25 @@ class YouTubeShortsUploader(BaseUploader):
 
         step = "launch"
         async with async_playwright() as playwright:
-            context = await playwright.chromium.launch_persistent_context(
-                **persistent_context_options(
-                    self.settings,
-                    profile_dir,
-                    headless=self.settings.headless,
-                )
+            launch_options = persistent_context_options(
+                self.settings,
+                profile_dir,
+                headless=self.settings.headless,
             )
+            launch_options["user_agent"] = _DESKTOP_CHROME_UA
+            launch_options["ignore_default_args"] = ["--enable-automation"]
+            launch_options["args"] = [
+                "--no-sandbox",
+                "--disable-dev-shm-usage",
+                "--disable-blink-features=AutomationControlled",
+                "--disable-gpu",
+            ]
+            launch_options["viewport"] = {"width": 1440, "height": 900}
+            context = await playwright.chromium.launch_persistent_context(**launch_options)
             context.set_default_timeout(60_000)
-            await context.add_init_script(WEBDRIVER_INIT_SCRIPT)
+            await context.add_init_script(
+                "Object.defineProperty(navigator, 'webdriver', {get: () => undefined})"
+            )
             await _apply_portable_session(context, profile_dir)
             page = context.pages[0] if context.pages else await context.new_page()
             for extra in list(context.pages)[1:]:
@@ -82,7 +96,7 @@ class YouTubeShortsUploader(BaseUploader):
                 step = "open-studio"
                 upload_url = brand_upload_url(profile_dir)
                 logger.info("Opening Brand Channel upload page {}", upload_url)
-                await page.goto(upload_url, wait_until="domcontentloaded", timeout=90_000)
+                await self._open_studio_page(page, upload_url)
                 await self._wait_studio_ready(page)
                 self._raise_if_login(page, channel)
                 await self._dismiss_studio_overlays(page)
@@ -190,6 +204,50 @@ class YouTubeShortsUploader(BaseUploader):
                 f"The scheduler will keep running."
             )
 
+    async def _open_studio_page(self, page, upload_url: str) -> None:
+        await page.goto(upload_url, wait_until="domcontentloaded", timeout=90_000)
+        await self._bypass_browser_warning(page)
+        if "/videos/upload" in upload_url and "/videos/upload" not in page.url.split("?", 1)[0]:
+            logger.info("Studio left the upload URL after the browser warning; opening it again")
+            await page.goto(upload_url, wait_until="domcontentloaded", timeout=90_000)
+            await self._bypass_browser_warning(page)
+
+    async def _bypass_browser_warning(self, page) -> None:
+        """Leave YouTube's unsupported-browser wall if headless Chromium was detected."""
+        candidates = (
+            page.get_by_text("SKIP TO YOUTUBE STUDIO", exact=False),
+            page.get_by_text("LEWATI KE YOUTUBE STUDIO", exact=False),
+            page.locator(
+                "a:has-text('SKIP TO YOUTUBE STUDIO'), button:has-text('SKIP TO YOUTUBE STUDIO'), "
+                "a:has-text('LEWATI KE YOUTUBE STUDIO'), button:has-text('LEWATI KE YOUTUBE STUDIO')"
+            ),
+        )
+        target = None
+        for locator in candidates:
+            try:
+                node = locator.first
+                if await node.count() and await node.is_visible():
+                    target = node
+                    break
+            except Exception:
+                continue
+        if target is None:
+            return
+        logger.warning("Skipped the unsupported-browser interstitial (Improve your experience)")
+        try:
+            await target.click(timeout=5_000)
+        except Exception as exc:
+            logger.warning("Could not click SKIP TO YOUTUBE STUDIO: {}", exc)
+            return
+        try:
+            await page.wait_for_load_state("domcontentloaded", timeout=30_000)
+        except Exception:
+            pass
+        try:
+            await page.locator("ytcp-app").first.wait_for(state="attached", timeout=45_000)
+        except Exception:
+            logger.info("ytcp-app was not attached after skipping the browser warning")
+
     async def _wait_studio_ready(self, page) -> None:
         app_seen = False
         try:
@@ -257,20 +315,23 @@ class YouTubeShortsUploader(BaseUploader):
 
     async def _upload_surface_present(self, page) -> bool:
         try:
-            if await page.locator("ytcp-uploads-file-picker").count():
-                return True
-            return bool(await page.locator("ytcp-uploads-dialog").count())
+            await page.locator(_FILE_INPUT).first.wait_for(state="attached", timeout=2_000)
+            return True
         except Exception:
             return False
 
     async def _click_create_upload(self, page) -> bool:
         try:
-            create = page.locator("#create-icon").first
+            create = page.locator("#upload-icon").first
             try:
-                await create.wait_for(state="visible", timeout=12_000)
+                await create.wait_for(state="visible", timeout=4_000)
             except Exception:
-                create = page.get_by_role("button", name=_CREATE_RE).first
-                await create.wait_for(state="visible", timeout=8_000)
+                create = page.locator("#create-icon").first
+                try:
+                    await create.wait_for(state="visible", timeout=8_000)
+                except Exception:
+                    create = page.get_by_role("button", name=_CREATE_RE).first
+                    await create.wait_for(state="visible", timeout=8_000)
             await create.click()
             await page.wait_for_timeout(1500)
             named = page.locator("tp-yt-paper-item, ytcp-text-menu-item").filter(
@@ -296,7 +357,7 @@ class YouTubeShortsUploader(BaseUploader):
             return False
 
     async def _choose_file(self, page, video_path: Path) -> None:
-        file_input = page.locator("ytcp-uploads-file-picker input[type='file']").first
+        file_input = page.locator(_FILE_INPUT).first
         try:
             await file_input.wait_for(state="attached", timeout=10_000)
             await file_input.set_input_files(str(video_path))
