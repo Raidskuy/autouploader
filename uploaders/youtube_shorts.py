@@ -79,10 +79,17 @@ class YouTubeShortsUploader(BaseUploader):
             launch_options["args"] = [
                 "--no-sandbox",
                 "--disable-dev-shm-usage",
-                "--disable-blink-features=AutomationControlled",
                 "--disable-gpu",
+                "--disable-software-rasterizer",
+                "--disable-extensions",
+                "--disable-background-networking",
+                "--disable-sync",
+                "--metrics-recording-only",
+                "--no-first-run",
+                "--renderer-process-limit=2",
+                "--disable-blink-features=AutomationControlled",
             ]
-            launch_options["viewport"] = {"width": 1440, "height": 900}
+            launch_options["viewport"] = {"width": 1280, "height": 800}
             context = await playwright.chromium.launch_persistent_context(**launch_options)
             context.set_default_timeout(60_000)
             await context.add_init_script(
