@@ -9,6 +9,7 @@ from pathlib import Path
 from apscheduler.schedulers.asyncio import AsyncIOScheduler
 from loguru import logger
 
+from core.automation import automation_enabled
 from core.config import Settings, channel_label, is_inside
 from core.database import Database, VideoBusy, VideoNotFound
 from core.drive_archiver import DriveArchiver
@@ -351,6 +352,9 @@ class UploaderScheduler:
         logger.warning("Left a blocked video in place: {} ({})", video["filename"], message)
 
     def _enqueue_due_if_idle(self) -> None:
+        if not automation_enabled(self.settings):
+            logger.debug("Automation is off; scheduled uploads stay in stock")
+            return
         if self.active_jobs > 0 or self.upload_lock.locked():
             return
         found = self._find_due()

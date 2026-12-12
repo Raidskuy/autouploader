@@ -49,6 +49,12 @@
            x-text="'Connected as: ' + access.you.label + ' (' + access.you.ip + ')'"></p>
         <div class="flex items-center gap-3">
           <p class="text-xs text-zinc-500" x-text="lastRefresh ? 'Updated ' + lastRefresh : ''"></p>
+          <button type="button" @click="setAutomation(!automationOn())" :disabled="automationBusy || !summary"
+            class="inline-flex items-center gap-2 rounded-full px-3 py-2 text-sm font-semibold ring-1 ring-white/10 disabled:opacity-50"
+            :class="automationOn() ? 'bg-emerald-400 text-zinc-950' : 'bg-zinc-800 text-zinc-200'">
+            <span class="h-2.5 w-2.5 rounded-full" :class="automationOn() ? 'bg-zinc-950' : 'bg-zinc-500'"></span>
+            <span x-text="!summary ? 'Automasi' : (automationOn() ? 'Automasi nyala' : 'Automasi mati')"></span>
+          </button>
           <button type="button" @click="scan()" :disabled="scanning"
             class="rounded-full bg-emerald-400 px-4 py-2 text-sm font-semibold text-zinc-950 transition hover:bg-emerald-300 disabled:opacity-50">
             <span x-text="scanning ? 'Scanning…' : 'Scan Queue Now'"></span>
@@ -57,6 +63,9 @@
       </div>
     </header>
 
+    <div x-show="summary && summary.automation_enabled === false" x-cloak class="mt-4 rounded-2xl border border-zinc-500/40 bg-zinc-800/80 px-4 py-3 text-sm text-zinc-200">
+      Automasi mati. Video tetap masuk stok dan belum diunggah. Nyalakan saklar kalau stok sudah siap.
+    </div>
     <div x-show="error" x-cloak class="mt-4 rounded-2xl border border-red-500/40 bg-red-500/10 px-4 py-3 text-sm text-red-100" x-text="error"></div>
     <div x-show="notice" x-cloak class="mt-4 rounded-2xl border border-emerald-500/30 bg-emerald-500/10 px-4 py-3 text-sm text-emerald-100" x-text="notice"></div>
     <div x-show="notices().length" x-cloak class="mt-4 rounded-2xl border border-red-500/40 bg-red-500/10 px-4 py-3 text-sm text-red-100">
@@ -436,6 +445,7 @@
         archiveChannel: '',
         archiveQuery: '',
         scanning: false,
+        automationBusy: false,
         saving: false,
         access: { you: null, entries: [] },
         accessUnlocked: false,
@@ -838,7 +848,33 @@
         isActive() {
           return !!this.summary && this.summary.worker_status && this.summary.worker_status !== 'idle';
         },
+        automationOn() {
+          return !!(this.summary && this.summary.automation_enabled);
+        },
+        async setAutomation(enabled) {
+          this.automationBusy = true;
+          this.error = '';
+          try {
+            const res = await fetch('/api/automation', {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ enabled: !!enabled })
+            });
+            if (!res.ok) throw new Error(await readError(res));
+            await this.refreshSummary();
+            this.notice = enabled
+              ? 'Automasi nyala. Upload dari stok mengikuti jadwal.'
+              : 'Automasi mati. Stok tidak diunggah.';
+          } catch (err) {
+            this.error = err.message || 'Saklar automasi gagal';
+          } finally {
+            this.automationBusy = false;
+          }
+        },
         workerDetail() {
+          if (this.summary && this.summary.automation_enabled === false && !this.isActive()) {
+            return 'Automasi mati. Stok menunggu sampai saklar dinyalakan.';
+          }
           if (!this.summary || !this.isActive()) return 'Scheduler is watching the queue.';
           if (this.summary.worker_status === 'archiving') return this.summary.worker_detail || 'Moving a video to Google Drive.';
           return this.summary.worker_detail || 'Uploading one video.';

@@ -21,6 +21,7 @@ from loguru import logger
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 from python_multipart.multipart import MultipartParser, parse_options_header
 
+from core.automation import automation_enabled, set_automation_enabled
 from core.config import (
     CHANNEL_ID_RE,
     TIME_RE,
@@ -44,6 +45,12 @@ _templates = Environment(
 _YOUTUBE_HOSTS = {"youtu.be", "www.youtube.com", "youtube.com", "m.youtube.com"}
 _QUEUE_STATUSES = ("queued", "uploading", "failed", "blocked")
 _ARCHIVE_STATUSES = ("archived", "uploaded_pending_archive")
+
+
+class AutomationIn(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    enabled: bool
 
 
 class ChannelIn(BaseModel):
@@ -309,6 +316,14 @@ def create_app() -> FastAPI:
     async def summary(request: Request) -> dict:
         return _summary(request)
 
+    @app.post("/api/automation")
+    async def update_automation(body: AutomationIn, request: Request) -> dict:
+        enabled = set_automation_enabled(request.app.state.settings, body.enabled)
+        logger.info("Scheduled uploads {}", "on" if enabled else "off")
+        if enabled:
+            await request.app.state.scheduler.tick()
+        return {"enabled": enabled}
+
     @app.get("/api/videos")
     async def videos(
         request: Request,
@@ -495,6 +510,7 @@ def _summary(request: Request) -> dict:
         "archived_gb": round(db.archived_size_mb() / 1024, 2),
         "failed_count": counts["failed"],
         "pending_archive_count": counts["uploaded_pending_archive"],
+        "automation_enabled": automation_enabled(settings),
         "worker_status": scheduler.worker_status,
         "worker_detail": scheduler.worker_detail or "",
         "active_video": scheduler.active_video,
