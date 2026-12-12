@@ -396,8 +396,17 @@ class YouTubeShortsUploader(BaseUploader):
     async def _set_audience(self, page, *, made_for_kids: bool) -> None:
         name = "VIDEO_MADE_FOR_KIDS_MFK" if made_for_kids else "VIDEO_MADE_FOR_KIDS_NOT_MFK"
         radio = page.locator(f"tp-yt-paper-radio-button[name='{name}']").first
-        await radio.wait_for(state="visible", timeout=30_000)
-        await radio.click()
+        try:
+            await radio.wait_for(state="attached", timeout=30_000)
+            await radio.click(timeout=8_000)
+        except Exception:
+            logger.warning("Audience radio {} was not clickable; trying the label", name)
+        if not await _is_checked(radio):
+            pattern = _FOR_KIDS_RE if made_for_kids else _NOT_FOR_KIDS_RE
+            label = page.get_by_text(pattern).first
+            await label.click(timeout=8_000)
+        if not await _is_checked(radio):
+            raise UploadStepError("metadata", "Audience was not selected")
 
     async def _set_tags(self, page, tags: list[str]) -> None:
         if not tags:
@@ -418,41 +427,56 @@ class YouTubeShortsUploader(BaseUploader):
             await box.press("Enter")
 
     async def _advance_to_visibility(self, page) -> None:
-        for _ in range(3):
+        for _ in range(4):
             if await self._visibility_visible(page):
                 return
             button = page.locator("#next-button").first
             await button.wait_for(state="visible", timeout=30_000)
             await self._wait_enabled(page, "#next-button")
             await button.click()
-            try:
-                await page.locator("tp-yt-paper-radio-button[name='PUBLIC']").first.wait_for(
-                    state="visible",
-                    timeout=2_500,
-                )
-                return
-            except Exception:
-                continue
+            await page.wait_for_timeout(800)
         if not await self._visibility_visible(page):
             raise UploadStepError("wizard", "Visibility step did not appear")
 
     async def _visibility_visible(self, page) -> bool:
         try:
-            return await page.locator("tp-yt-paper-radio-button[name='PUBLIC']").first.is_visible()
+            panel = page.locator("ytcp-video-visibility-select").first
+            return bool(await panel.count()) and await panel.is_visible()
         except Exception:
             return False
 
     async def _apply_schedule(self, page, publish_at: datetime) -> None:
-        expand = page.locator("#second-container-expand-button").first
+        radio = page.locator("tp-yt-paper-radio-button[name='SCHEDULE']").first
         try:
-            await expand.wait_for(state="visible", timeout=15_000)
-        except Exception as exc:
-            raise UploadStepError("schedule", "YouTube schedule control was not found") from exc
-        if (await expand.get_attribute("aria-expanded")) != "true":
-            await expand.click()
+            if await radio.count():
+                await radio.click(timeout=8_000)
+        except Exception:
+            logger.info("Schedule radio was not clicked directly")
+        if not await self._schedule_expanded(page):
+            expand = page.locator("#second-container, #second-container-expand-button").first
+            try:
+                if await expand.count():
+                    await expand.click(timeout=8_000)
+            except Exception:
+                logger.info("Schedule container was not clicked")
+        if not await self._schedule_expanded(page):
+            label = page.locator("ytcp-video-visibility-select").get_by_text(_SCHEDULE_RE).first
+            await label.click(timeout=8_000)
+        if not await self._schedule_expanded(page):
+            raise UploadStepError("schedule", "Schedule section did not expand")
         await self._pick_schedule_date(page, publish_at)
         await self._pick_schedule_time(page, publish_at)
         logger.info("Scheduled YouTube publish for {}", publish_at.isoformat(timespec="minutes"))
+
+    async def _schedule_expanded(self, page) -> bool:
+        expand = page.locator("#second-container-expand-button").first
+        try:
+            if await expand.count() and (await expand.get_attribute("aria-expanded")) == "true":
+                return True
+            trigger = page.locator("#datepicker-trigger").first
+            return bool(await trigger.count()) and await trigger.is_visible()
+        except Exception:
+            return False
 
     async def _pick_schedule_date(self, page, publish_at: datetime) -> None:
         await page.locator("#datepicker-trigger").first.click()
@@ -519,8 +543,16 @@ class YouTubeShortsUploader(BaseUploader):
     async def _choose_visibility(self, page, privacy: str) -> None:
         name = VISIBILITY[privacy]
         radio = page.locator(f"tp-yt-paper-radio-button[name='{name}']").first
-        await radio.wait_for(state="visible", timeout=30_000)
-        await radio.click()
+        try:
+            await radio.wait_for(state="attached", timeout=20_000)
+            await radio.click(timeout=8_000)
+        except Exception:
+            logger.warning("Visibility radio {} was not clickable; trying the label", name)
+        if not await _is_checked(radio):
+            label = page.locator("ytcp-video-visibility-select").get_by_text(_VISIBILITY_RE[name]).first
+            await label.click(timeout=8_000)
+        if not await _is_checked(radio):
+            raise UploadStepError("visibility", f"{privacy} was not selected")
 
     async def _wait_until_publishable(self, page) -> None:
         deadline = time.monotonic() + self.settings.upload_timeout_seconds
@@ -553,25 +585,46 @@ class YouTubeShortsUploader(BaseUploader):
             await asyncio.sleep(2)
         raise UploadStepError("processing", "Timed out waiting for YouTube upload processing")
 
+    async def _wait_for_upload_transfer(self, page) -> None:
+        deadline = time.monotonic() + 120
+        while time.monotonic() < deadline:
+            state = await page.evaluate(_PROGRESS_JS)
+            if not isinstance(state, dict):
+                await asyncio.sleep(2)
+                continue
+            text = (state.get("text") or "").lower()
+            if state.get("uploading") or re.search(r"uploading|mengupload|mengunggah", text):
+                await asyncio.sleep(2)
+                continue
+            return
+        raise UploadStepError("publish", "Timed out waiting for the video file to finish uploading")
+
     async def _publish(self, page) -> None:
-        await self._wait_enabled(page, "#done-button")
+        await self._wait_for_upload_transfer(page)
         button = page.locator("#done-button").first
-        await button.click()
+        clicked = False
         try:
-            await page.wait_for_timeout(1500)
-            await page.wait_for_function(
-                """() => {
-                    const text = (document.body.innerText || '').toLowerCase();
-                    return text.includes('video published')
-                        || text.includes('video dipublikasikan')
-                        || text.includes('video saved')
-                        || text.includes('video disimpan')
-                        || !document.querySelector('ytcp-uploads-dialog');
-                }""",
-                timeout=60_000,
-            )
+            await self._wait_enabled(page, "#done-button")
+            await button.click(timeout=8_000)
+            clicked = True
         except Exception:
-            logger.warning("Publish was clicked but the confirmation text was not detected")
+            logger.warning("Done button id was not clickable; trying the publish label")
+        if not clicked:
+            label = page.get_by_role(
+                "button",
+                name=re.compile(r"^(Publish|Schedule|Publikasikan|Jadwalkan|Simpan)$", re.I),
+            ).first
+            try:
+                await label.click(timeout=8_000)
+            except Exception as exc:
+                raise UploadStepError("publish", "Done button was not clickable") from exc
+        try:
+            await page.wait_for_function(_PUBLISH_CONFIRM_JS, timeout=30_000)
+        except Exception as exc:
+            raise UploadStepError(
+                "publish",
+                "Publish confirmation did not appear. The video may still be a draft.",
+            ) from exc
 
     async def _extract_url(self, page) -> str:
         href = ""
@@ -707,6 +760,19 @@ def _local_storage_script(origins: list) -> str:
     )
 
 
+async def _is_checked(radio) -> bool:
+    try:
+        return bool(
+            await radio.evaluate(
+                """(el) => el.getAttribute('aria-checked') === 'true'
+                    || el.hasAttribute('checked')
+                    || el.checked === true"""
+            )
+        )
+    except Exception:
+        return False
+
+
 async def _replace_text(page, locator, text: str) -> None:
     await locator.click()
     modifier = "Meta" if platform.system() == "Darwin" else "Control"
@@ -797,6 +863,20 @@ def _parse_publish_at(value: str | None) -> datetime | None:
     return parsed
 
 
+_NOT_FOR_KIDS_RE = re.compile(
+    r"No, it.?s not made for kids|Tidak, video ini tidak dibuat untuk anak-anak",
+    re.I,
+)
+_FOR_KIDS_RE = re.compile(
+    r"Yes, it.?s made for kids|Ya, video ini dibuat untuk anak-anak",
+    re.I,
+)
+_SCHEDULE_RE = re.compile(r"^(Schedule|Jadwalkan)$", re.I)
+_VISIBILITY_RE = {
+    "PUBLIC": re.compile(r"^(Public|Publik)$", re.I),
+    "UNLISTED": re.compile(r"^(Unlisted|Tidak tercantum|Tidak publik)$", re.I),
+    "PRIVATE": re.compile(r"^(Private|Pribadi)$", re.I),
+}
 _REVIEW_RE = re.compile(r"masih memeriksa|still checking your content|periksa lagi konten", re.I)
 _BLOCK_RE = re.compile(
     r"video (?:has been |was )?blocked|upload blocked|diblokir|video ditolak|"
@@ -817,6 +897,16 @@ def _limit_tags(tags: list[str]) -> list[str]:
         cleaned.append(item[:100])
         total += len(item) + 1
     return cleaned
+
+
+_PUBLISH_CONFIRM_JS = r"""() => {
+    const text = (document.body && document.body.innerText || '').toLowerCase();
+    if (document.querySelector('ytcp-video-share-dialog')) return true;
+    return text.includes('video published')
+        || text.includes('video scheduled')
+        || text.includes('video dipublikasikan')
+        || text.includes('video dijadwalkan');
+}"""
 
 
 _ENABLED_JS = r"""(selector) => {
