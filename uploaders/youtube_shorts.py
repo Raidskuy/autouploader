@@ -38,6 +38,10 @@ VISIBILITY = {
     "unlisted": "UNLISTED",
     "private": "PRIVATE",
 }
+_DISMISS_RE = re.compile(r"^(Close|Dismiss|Got it|Continue|Tutup|Mengerti|Lanjutkan)$", re.I)
+_CREATE_RE = re.compile(r"^(Create|Buat)$", re.I)
+_UPLOAD_ITEM_RE = re.compile(r"Upload videos?|Unggah video", re.I)
+_FILE_BUTTON_RE = re.compile(r"Select files|Pilih file", re.I)
 
 
 class YouTubeShortsUploader(BaseUploader):
@@ -83,6 +87,7 @@ class YouTubeShortsUploader(BaseUploader):
                 )
                 await page.wait_for_timeout(1500)
                 self._raise_if_login(page, channel)
+                await self._dismiss_studio_overlays(page)
 
                 step = "open-upload"
                 if not await self._open_upload_dialog(page):
@@ -94,9 +99,7 @@ class YouTubeShortsUploader(BaseUploader):
                     self._raise_if_login(page, channel)
 
                 step = "choose-file"
-                file_input = page.locator("input[type='file']").first
-                await file_input.wait_for(state="attached", timeout=60_000)
-                await file_input.set_input_files(str(path))
+                await self._choose_file(page, path)
                 logger.info("Uploading {} to YouTube Studio", path.name)
 
                 step = "metadata"
@@ -127,16 +130,16 @@ class YouTubeShortsUploader(BaseUploader):
                     logger.info("YouTube URL for {}: {}", path.name, url)
                 return url or ""
             except ContentBlockedError:
-                await self._screenshot(page)
+                await self._screenshot(page, channel.id, step)
                 raise
             except SessionExpiredError:
-                await self._screenshot(page)
+                await self._screenshot(page, channel.id, step)
                 raise
             except UploadStepError:
-                await self._screenshot(page)
+                await self._screenshot(page, channel.id, step)
                 raise
             except Exception as exc:
-                await self._screenshot(page)
+                await self._screenshot(page, channel.id, step)
                 raise UploadStepError(step, str(exc)) from exc
             finally:
                 await context.close()
@@ -194,19 +197,111 @@ class YouTubeShortsUploader(BaseUploader):
                 f"The scheduler will keep running."
             )
 
+    async def _dismiss_studio_overlays(self, page) -> None:
+        """Close welcome or announcement dialogs that cover the Create button."""
+        dialogs = page.locator(
+            "ytcp-warm-welcome-dialog, ytcp-system-message-dialog, ytcp-dialog, tp-yt-paper-dialog"
+        )
+        buttons = page.get_by_role("button", name=_DISMISS_RE)
+        for _ in range(4):
+            try:
+                count = await dialogs.count()
+                visible = False
+                for index in range(min(count, 4)):
+                    if await dialogs.nth(index).is_visible():
+                        visible = True
+                        break
+                if not visible:
+                    return
+            except Exception:
+                return
+            clicked = False
+            try:
+                button_count = await buttons.count()
+            except Exception:
+                button_count = 0
+            for index in range(min(button_count, 5)):
+                button = buttons.nth(index)
+                try:
+                    if not await button.is_visible():
+                        continue
+                    await button.click(timeout=2_000)
+                    clicked = True
+                    await page.wait_for_timeout(400)
+                    break
+                except Exception:
+                    continue
+            if clicked:
+                continue
+            try:
+                await page.keyboard.press("Escape")
+                await page.wait_for_timeout(400)
+            except Exception:
+                return
+
     async def _open_upload_dialog(self, page) -> bool:
-        try:
-            create = page.locator("#create-icon").first
-            await create.wait_for(state="visible", timeout=30_000)
-            await create.click()
-            item = page.locator("#text-item-0").first
-            await item.wait_for(state="visible", timeout=10_000)
-            await item.click()
-            await page.locator("input[type='file']").first.wait_for(state="attached", timeout=15_000)
+        if await self._click_create_upload(page):
             return True
-        except Exception:
+        target = _channel_upload_url(page.url)
+        if not target:
             logger.warning("Create → Upload videos was not clickable; opening /upload instead")
             return False
+        logger.warning("Upload dialog did not open; navigating to {}", target)
+        try:
+            await page.goto(target, wait_until="domcontentloaded", timeout=90_000)
+            await page.locator("ytcp-uploads-dialog, input[type='file']").first.wait_for(
+                state="attached",
+                timeout=30_000,
+            )
+            return True
+        except Exception as exc:
+            logger.warning("Direct upload URL failed ({}). Opening /upload instead", exc)
+            return False
+
+    async def _click_create_upload(self, page) -> bool:
+        try:
+            create = page.locator("#create-icon").first
+            try:
+                await create.wait_for(state="visible", timeout=45_000)
+            except Exception:
+                create = page.get_by_role("button", name=_CREATE_RE).first
+                await create.wait_for(state="visible", timeout=20_000)
+            await create.click()
+            named = page.locator("tp-yt-paper-item, ytcp-text-menu-item").filter(
+                has_text=_UPLOAD_ITEM_RE
+            ).first
+            item = page.locator("#text-item-0").first
+            try:
+                await named.wait_for(state="visible", timeout=15_000)
+                await named.click()
+            except Exception:
+                await item.wait_for(state="visible", timeout=10_000)
+                await item.click()
+            await page.locator("ytcp-uploads-dialog").first.wait_for(state="attached", timeout=25_000)
+            return True
+        except Exception as exc:
+            logger.warning("Create → Upload videos was not clickable: {}", exc)
+            return False
+
+    async def _choose_file(self, page, video_path: Path) -> None:
+        file_input = page.locator("input[type='file']").first
+        try:
+            await file_input.wait_for(state="attached", timeout=60_000)
+            await file_input.set_input_files(str(video_path))
+            return
+        except Exception as exc:
+            logger.warning("Hidden file input was not attached ({}); opening Select files", exc)
+        button = page.locator("ytcp-uploads-file-picker").get_by_role("button", name=_FILE_BUTTON_RE).first
+        if not await button.count():
+            button = page.locator("ytcp-uploads-file-picker").get_by_text(_FILE_BUTTON_RE).first
+        if not await button.count():
+            raise UploadStepError("choose-file", "Could not attach the video file: Select files button was not found")
+        try:
+            async with page.expect_file_chooser(timeout=15_000) as fc_info:
+                await button.click(timeout=5_000)
+            await (await fc_info.value).set_files(str(video_path))
+        except Exception as exc:
+            raise UploadStepError("choose-file", f"Could not attach the video file: {exc}") from exc
 
     async def _fill_metadata(self, page, metadata: dict) -> None:
         title = page.locator("#title-textarea #textbox").first
@@ -415,14 +510,34 @@ class YouTubeShortsUploader(BaseUploader):
     async def _wait_enabled(self, page, selector: str) -> None:
         await page.wait_for_function(_ENABLED_JS, arg=selector, timeout=60_000)
 
-    async def _screenshot(self, page) -> None:
+    async def _screenshot(self, page, channel_id: str, step: str) -> None:
+        safe_channel = re.sub(r"[^A-Za-z0-9._-]+", "_", channel_id or "channel")
+        safe_step = re.sub(r"[^A-Za-z0-9._-]+", "_", step or "error")
+        target = self.settings.log_dir / f"fail_{safe_channel}_{safe_step}.png"
+        saved = target
         try:
-            target = self.settings.log_dir / "last_upload_error.png"
             target.parent.mkdir(parents=True, exist_ok=True)
             await page.screenshot(path=str(target), full_page=False)
-            logger.error("Saved the failed upload screen to {}", target)
         except Exception:
-            logger.debug("Could not save an upload error screenshot")
+            saved = None
+        url = ""
+        title = ""
+        try:
+            url = page.url
+        except Exception:
+            pass
+        try:
+            title = await page.title()
+        except Exception:
+            pass
+        logger.error(
+            "Upload failed at step {} for {} (url={} title={} screenshot={})",
+            step,
+            channel_id,
+            url,
+            title,
+            saved or "unavailable",
+        )
 
 
 async def _apply_portable_session(context, profile_dir: Path) -> None:
@@ -519,6 +634,17 @@ async def _replace_text(page, locator, text: str) -> None:
     await page.keyboard.press("Backspace")
     if text:
         await page.keyboard.insert_text(text)
+
+
+def _channel_upload_url(page_url: str) -> str | None:
+    base = page_url.split("?", 1)[0].rstrip("/")
+    if "/channel/" not in base:
+        return None
+    for suffix in ("/videos/upload", "/videos"):
+        if base.endswith(suffix):
+            base = base[: -len(suffix)]
+            break
+    return f"{base}/videos/upload?d=ud"
 
 
 def _parse_publish_at(value: str | None) -> datetime | None:
