@@ -18,6 +18,22 @@ from loguru import logger
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 CHANNEL_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$")
 TIME_RE = re.compile(r"^([01]\d|2[0-3]):[0-5]\d$")
+CHANNEL_LABELS = {
+    "ichikiwier_id": "Gaming ID",
+    "ichikiwier_global": "Gaming Global",
+    "ichikiwier_tech": "Teknologi",
+    "ichikiwier_tech_global": "Teknologi Global",
+    "ichikiwier_sport": "Olahraga",
+    "ichikiwier_sports_en": "Olahraga Global",
+    "ichikiwier_viral": "Viral",
+    "ichikiwier_universe": "Viral Global",
+    "ichikiwier_bijaksana": "Podcast",
+    "ichikiwier_mind": "Podcast Global",
+}
+
+
+def channel_label(channel_id: str, fallback: str = "") -> str:
+    return CHANNEL_LABELS.get(channel_id) or fallback or channel_id
 PRIVACY_VALUES = {"public", "unlisted", "private"}
 
 _logging_ready = False

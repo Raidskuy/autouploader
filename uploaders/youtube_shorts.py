@@ -8,6 +8,7 @@ import json
 import platform
 import re
 import time
+from datetime import datetime
 from pathlib import Path
 from urllib.parse import urlparse
 
@@ -24,6 +25,7 @@ from core.queue_scanner import (
 from uploaders.base import (
     WEBDRIVER_INIT_SCRIPT,
     BaseUploader,
+    ContentBlockedError,
     SessionExpiredError,
     UploadStepError,
     clear_profile_locks,
@@ -104,7 +106,11 @@ class YouTubeShortsUploader(BaseUploader):
                 await self._advance_to_visibility(page)
 
                 step = "visibility"
-                await self._choose_visibility(page, metadata["privacy"])
+                publish_at = _parse_publish_at(video.get("publish_at"))
+                if publish_at is not None:
+                    await self._apply_schedule(page, publish_at)
+                else:
+                    await self._choose_visibility(page, metadata["privacy"])
 
                 step = "processing"
                 await self._wait_until_publishable(page)
@@ -112,12 +118,17 @@ class YouTubeShortsUploader(BaseUploader):
                 step = "publish"
                 url = await self._extract_url(page)
                 await self._publish(page)
+                await self._dismiss_review_dialog(page)
+                self._raise_if_blocked(await self._body_text(page))
                 url = await self._extract_url(page) or url
                 if not url:
                     logger.warning("Published {} but no video URL was visible", path.name)
                 else:
                     logger.info("YouTube URL for {}: {}", path.name, url)
                 return url or ""
+            except ContentBlockedError:
+                await self._screenshot(page)
+                raise
             except SessionExpiredError:
                 await self._screenshot(page)
                 raise
@@ -255,6 +266,80 @@ class YouTubeShortsUploader(BaseUploader):
             return await page.locator("tp-yt-paper-radio-button[name='PUBLIC']").first.is_visible()
         except Exception:
             return False
+
+    async def _apply_schedule(self, page, publish_at: datetime) -> None:
+        expand = page.locator("#second-container-expand-button").first
+        try:
+            await expand.wait_for(state="visible", timeout=15_000)
+        except Exception as exc:
+            raise UploadStepError("schedule", "YouTube schedule control was not found") from exc
+        if (await expand.get_attribute("aria-expanded")) != "true":
+            await expand.click()
+        await self._pick_schedule_date(page, publish_at)
+        await self._pick_schedule_time(page, publish_at)
+        logger.info("Scheduled YouTube publish for {}", publish_at.isoformat(timespec="minutes"))
+
+    async def _pick_schedule_date(self, page, publish_at: datetime) -> None:
+        await page.locator("#datepicker-trigger").first.click()
+        picker = page.locator("ytcp-date-picker").first
+        await picker.wait_for(state="visible", timeout=8_000)
+        now = datetime.now(publish_at.tzinfo)
+        if (publish_at.year, publish_at.month) != (now.year, now.month):
+            forward = picker.locator("#navigate-forward").first
+            if await forward.count():
+                await forward.click()
+        day = str(publish_at.day)
+        cells = picker.locator(".day, button, tp-yt-paper-button")
+        count = await cells.count()
+        for index in range(count):
+            cell = cells.nth(index)
+            text = " ".join((await cell.inner_text()).split())
+            if text == day and await cell.is_visible():
+                await cell.click()
+                return
+        raise UploadStepError("schedule", f"Could not select {publish_at.date()} on the YouTube calendar")
+
+    async def _pick_schedule_time(self, page, publish_at: datetime) -> None:
+        await page.locator("#time-of-day-trigger").first.click()
+        typed = publish_at.strftime("%H:%M")
+        field = page.locator("ytcp-time-of-day-picker input, #time-of-day-trigger input").first
+        if await field.count():
+            await field.click()
+            await field.fill(typed)
+            await field.press("Enter")
+            return
+        option = page.locator("tp-yt-paper-item").filter(has_text=re.compile(rf"^{re.escape(typed)}$")).first
+        if await option.count():
+            await option.click()
+            return
+        raise UploadStepError("schedule", f"Could not set the YouTube publish time to {typed}")
+
+    async def _dismiss_review_dialog(self, page) -> None:
+        text = await self._body_text(page)
+        if not re.search(r"masih memeriksa|still checking your content|periksa lagi konten", text, re.I):
+            return
+        button = page.get_by_role("button", name=re.compile(r"^(Oke|OK|Okay)$", re.I))
+        if not await button.count():
+            button = page.locator("ytcp-button, tp-yt-paper-button, button").filter(
+                has_text=re.compile(r"^(Oke|OK|Okay)$", re.I)
+            )
+        if await button.count():
+            await button.first.click()
+            logger.info("Dismissed the YouTube content-check dialog")
+
+    async def _body_text(self, page) -> str:
+        try:
+            text = await page.evaluate("() => document.body ? document.body.innerText : ''")
+        except Exception:
+            return ""
+        return text if isinstance(text, str) else ""
+
+    def _raise_if_blocked(self, text: str) -> None:
+        if _REVIEW_RE.search(text) and not _BLOCK_RE.search(text):
+            return
+        match = _BLOCK_RE.search(text)
+        if match:
+            raise ContentBlockedError(f"YouTube blocked this video: {match.group(0)}")
 
     async def _choose_visibility(self, page, privacy: str) -> None:
         name = VISIBILITY[privacy]
@@ -434,6 +519,24 @@ async def _replace_text(page, locator, text: str) -> None:
     await page.keyboard.press("Backspace")
     if text:
         await page.keyboard.insert_text(text)
+
+
+def _parse_publish_at(value: str | None) -> datetime | None:
+    if not value:
+        return None
+    try:
+        parsed = datetime.fromisoformat(value)
+    except ValueError:
+        return None
+    return parsed
+
+
+_REVIEW_RE = re.compile(r"masih memeriksa|still checking your content|periksa lagi konten", re.I)
+_BLOCK_RE = re.compile(
+    r"video (?:has been |was )?blocked|upload blocked|diblokir|video ditolak|"
+    r"melanggar pedoman komunitas|violates our community guidelines|copyright takedown",
+    re.I,
+)
 
 
 def _limit_tags(tags: list[str]) -> list[str]:

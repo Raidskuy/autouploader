@@ -6,6 +6,8 @@ import asyncio
 import json
 import os
 import re
+import shutil
+import subprocess
 import uuid
 from contextlib import asynccontextmanager
 from dataclasses import asdict
@@ -13,13 +15,22 @@ from pathlib import Path
 from urllib.parse import urlparse
 
 from fastapi import FastAPI, HTTPException, Request
-from fastapi.responses import HTMLResponse, JSONResponse
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
 from jinja2 import Environment, FileSystemLoader, select_autoescape
 from loguru import logger
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 from python_multipart.multipart import MultipartParser, parse_options_header
 
-from core.config import CHANNEL_ID_RE, TIME_RE, ChannelConfig, Settings, get_settings, is_inside, setup_logging
+from core.config import (
+    CHANNEL_ID_RE,
+    TIME_RE,
+    ChannelConfig,
+    Settings,
+    channel_label,
+    get_settings,
+    is_inside,
+    setup_logging,
+)
 from core.database import STATUSES, Database, VideoBusy, VideoNotFound, parse_tags
 from core.queue_scanner import IngestRejected
 from core.scheduler import UploaderScheduler, day_bounds
@@ -31,7 +42,7 @@ _templates = Environment(
     autoescape=select_autoescape(["html"]),
 )
 _YOUTUBE_HOSTS = {"youtu.be", "www.youtube.com", "youtube.com", "m.youtube.com"}
-_QUEUE_STATUSES = ("queued", "uploading", "failed")
+_QUEUE_STATUSES = ("queued", "uploading", "failed", "blocked")
 _ARCHIVE_STATUSES = ("archived", "uploaded_pending_archive")
 
 
@@ -319,6 +330,20 @@ def create_app() -> FastAPI:
         )
         return {"videos": [_serialize_video(row) for row in rows]}
 
+    @app.get("/api/videos/{video_id}/thumb")
+    async def video_thumb(video_id: int, request: Request) -> FileResponse:
+        video = request.app.state.db.get_video(video_id)
+        if video is None:
+            raise HTTPException(404, "Video not found")
+        path = Path(video["filepath"])
+        settings: Settings = request.app.state.settings
+        if not path.is_file() or not is_inside(path, settings.queue_dir):
+            raise HTTPException(404, "Preview is not available")
+        thumb = _ensure_thumb(settings, video_id, path)
+        if thumb is None:
+            raise HTTPException(404, "Preview is not available")
+        return FileResponse(thumb, media_type="image/jpeg")
+
     @app.post("/api/scan")
     async def scan(request: Request) -> dict:
         registered = await request.app.state.scheduler.scan_now()
@@ -472,8 +497,20 @@ def _summary(request: Request) -> dict:
         "pending_archive_count": counts["uploaded_pending_archive"],
         "worker_status": scheduler.worker_status,
         "worker_detail": scheduler.worker_detail or "",
+        "active_video": scheduler.active_video,
         "last_error": scheduler.last_error or "",
         "blocked_channels": sorted(scheduler.blocked_channels),
+        "board": scheduler.schedule_board(),
+        "notices": [
+            {
+                "id": row["id"],
+                "channel_id": row["channel_id"],
+                "label": channel_label(row["channel_id"]),
+                "filename": row["filename"],
+                "message": row.get("error_message") or "YouTube memblokir video ini.",
+            }
+            for row in db.list_videos(("blocked",), newest_first=True, limit=20)
+        ],
         "channels": _channel_payloads(request),
         "timezone": settings.timezone,
     }
@@ -486,6 +523,7 @@ def _channel_payloads(request: Request) -> list[dict]:
     payloads = []
     for channel in settings.load_channels():
         item = asdict(channel)
+        item["label"] = channel_label(channel.id, channel.name)
         item["uploaded_today"] = db.count_uploaded_between(start, end, channel.id)
         payloads.append(item)
     return payloads
@@ -509,6 +547,7 @@ def _serialize_video(row: dict) -> dict:
         "created_at": row.get("created_at"),
         "uploaded_at": row.get("uploaded_at"),
         "archived_at": row.get("archived_at"),
+        "publish_at": row.get("publish_at") or "",
     }
 
 
@@ -519,6 +558,43 @@ def _safe_youtube_url(url: str | None) -> str:
     if parsed.scheme != "https" or parsed.netloc not in _YOUTUBE_HOSTS:
         return ""
     return url
+
+
+def _ensure_thumb(settings: Settings, video_id: int, source: Path) -> Path | None:
+    folder = settings.data_dir / "thumbs"
+    folder.mkdir(parents=True, exist_ok=True)
+    target = folder / f"{video_id}.jpg"
+    try:
+        fresh = target.is_file() and target.stat().st_mtime >= source.stat().st_mtime
+    except OSError:
+        fresh = False
+    if fresh:
+        return target
+    ffmpeg = shutil.which("ffmpeg")
+    if not ffmpeg:
+        return None
+    try:
+        subprocess.run(
+            [
+                ffmpeg,
+                "-y",
+                "-ss",
+                "0.5",
+                "-i",
+                str(source),
+                "-frames:v",
+                "1",
+                "-vf",
+                "scale=480:-2",
+                str(target),
+            ],
+            capture_output=True,
+            timeout=40,
+            check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    return target if target.is_file() else None
 
 
 def _unlink_queue_files(settings: Settings, filepath: str) -> None:

@@ -8,6 +8,9 @@
   <script src="https://cdn.tailwindcss.com"></script>
   <style>
     [x-cloak] { display: none !important; }
+    .folder-card { width: 148px; }
+    .folder-tab { height: 14px; width: 52px; border-radius: 8px 10px 0 0; background: #eab308; }
+    .folder-body { height: 104px; border-radius: 0 12px 12px 12px; background: linear-gradient(180deg, #facc15, #eab308); }
     body { background:
       radial-gradient(1200px 500px at 10% -10%, rgba(16, 185, 129, 0.14), transparent 55%),
       radial-gradient(900px 400px at 100% 0%, rgba(56, 189, 248, 0.08), transparent 50%),
@@ -39,6 +42,18 @@
 
     <div x-show="error" x-cloak class="mt-4 rounded-2xl border border-red-500/40 bg-red-500/10 px-4 py-3 text-sm text-red-100" x-text="error"></div>
     <div x-show="notice" x-cloak class="mt-4 rounded-2xl border border-emerald-500/30 bg-emerald-500/10 px-4 py-3 text-sm text-emerald-100" x-text="notice"></div>
+    <div x-show="notices().length" x-cloak class="mt-4 rounded-2xl border border-red-500/40 bg-red-500/10 px-4 py-3 text-sm text-red-100">
+      <p class="font-medium">YouTube memblokir video. Video itu dibiarkan, tidak dicoba ulang.</p>
+      <ul class="mt-2 space-y-1">
+        <template x-for="item in notices()" :key="'notice-' + item.id">
+          <li>
+            <span class="font-medium" x-text="item.label"></span>
+            <span x-text="' · ' + item.filename"></span>
+            <span class="block text-red-200/80" x-text="item.message"></span>
+          </li>
+        </template>
+      </ul>
+    </div>
     <div x-show="summary && summary.last_error" x-cloak class="mt-4 rounded-2xl border border-amber-500/40 bg-amber-500/10 px-4 py-3 text-sm text-amber-100">
       <p class="font-medium">Needs attention</p>
       <p class="mt-1" x-text="summary.last_error"></p>
@@ -99,92 +114,94 @@
       <button type="button" role="tab" @click="tab = 'queue'" :aria-selected="tab === 'queue'"
         class="rounded-full px-4 py-2 text-sm font-medium"
         :class="tab === 'queue' ? 'bg-zinc-100 text-zinc-950' : 'bg-zinc-900 text-zinc-400 ring-1 ring-white/10'">Video Stock</button>
+      <button type="button" role="tab" @click="tab = 'progress'" :aria-selected="tab === 'progress'"
+        class="rounded-full px-4 py-2 text-sm font-medium"
+        :class="tab === 'progress' ? 'bg-zinc-100 text-zinc-950' : 'bg-zinc-900 text-zinc-400 ring-1 ring-white/10'">Progress upload</button>
       <button type="button" role="tab" @click="tab = 'archive'" :aria-selected="tab === 'archive'"
         class="rounded-full px-4 py-2 text-sm font-medium"
         :class="tab === 'archive' ? 'bg-zinc-100 text-zinc-950' : 'bg-zinc-900 text-zinc-400 ring-1 ring-white/10'">Google Drive Archive</button>
       <button type="button" role="tab" @click="tab = 'schedules'" :aria-selected="tab === 'schedules'"
         class="rounded-full px-4 py-2 text-sm font-medium"
         :class="tab === 'schedules' ? 'bg-zinc-100 text-zinc-950' : 'bg-zinc-900 text-zinc-400 ring-1 ring-white/10'">Upload Schedule</button>
-      <button type="button" role="tab" @click="tab = 'access'" :aria-selected="tab === 'access'"
+      <button type="button" role="tab" @click="openAccess()" :aria-selected="tab === 'access'"
         class="rounded-full px-4 py-2 text-sm font-medium"
         :class="tab === 'access' ? 'bg-zinc-100 text-zinc-950' : 'bg-zinc-900 text-zinc-400 ring-1 ring-white/10'">Access Control</button>
     </nav>
 
     <section x-show="tab === 'queue'" class="mt-4">
-      <div class="mb-3 flex flex-col gap-2 sm:flex-row sm:items-center sm:justify-between">
-        <label class="text-sm text-zinc-400">
-          Channel
-          <select x-model="channelFilter" @change="refreshQueue()" class="ml-2 rounded-lg border border-white/10 bg-zinc-900 px-3 py-2 text-sm text-zinc-100">
-            <option value="">All channels</option>
-            <template x-for="ch in channelOptions()" :key="ch.id">
-              <option :value="ch.id" x-text="ch.name"></option>
-            </template>
-          </select>
-        </label>
-        <p class="text-xs text-zinc-500">A new file is registered after its size stays unchanged for two scans, so a partial copy is skipped.</p>
+      <div x-show="!folderId">
+        <div class="flex flex-wrap gap-x-6 gap-y-8">
+          <template x-for="ch in (summary ? summary.channels : [])" :key="'folder-' + ch.id">
+            <button type="button" class="folder-card text-center" @click="folderId = ch.id">
+              <div class="folder-tab" :class="ch.enabled ? '' : 'opacity-40'"></div>
+              <div class="folder-body relative overflow-hidden" :class="ch.enabled ? '' : 'opacity-40'">
+                <template x-if="folderCover(ch.id) && !coverFailed[ch.id]">
+                  <img :src="folderCover(ch.id)" alt="" @error="coverFailed[ch.id] = true"
+                    class="absolute inset-2 h-[calc(100%-16px)] w-[calc(100%-16px)] rounded-md object-cover">
+                </template>
+              </div>
+              <p class="mt-2 text-sm font-medium text-zinc-100" x-text="ch.label || channelName(ch.id)"></p>
+              <p class="text-xs text-zinc-500" x-text="folderCount(ch.id) + (ch.enabled ? '' : ' · nonaktif')"></p>
+            </button>
+          </template>
+        </div>
+        <p x-show="summary && summary.channels && summary.channels.length === 0" class="rounded-2xl border border-dashed border-white/10 px-4 py-10 text-center text-sm text-zinc-500">Belum ada folder channel.</p>
       </div>
-      <div class="overflow-x-auto rounded-2xl border border-white/10">
-        <table class="w-full table-fixed text-left text-sm">
-          <colgroup>
-            <col>
-            <col style="width:11rem">
-            <col>
-            <col style="width:5rem">
-            <col style="width:9rem">
-            <col style="width:260px">
-            <col style="width:14rem">
-          </colgroup>
-          <thead class="bg-zinc-900/90 text-xs uppercase tracking-wide text-zinc-500">
-            <tr>
-              <th class="px-4 py-3 font-medium">File</th>
-              <th class="px-4 py-3 font-medium">Channel</th>
-              <th class="px-4 py-3 font-medium">Title</th>
-              <th class="px-4 py-3 font-medium">Size</th>
-              <th class="px-4 py-3 font-medium">Added</th>
-              <th class="max-w-[260px] px-4 py-3 font-medium">Status</th>
-              <th class="sticky right-0 z-10 min-w-[130px] whitespace-nowrap bg-zinc-900 px-4 py-3 font-medium">Actions</th>
-            </tr>
-          </thead>
-          <tbody class="divide-y divide-white/5 bg-zinc-950/40">
-            <template x-for="video in queue" :key="video.id">
-              <tr>
-                <td class="px-4 py-3">
-                  <div class="flex min-w-0 items-center gap-3">
-                    <div class="flex h-10 w-10 shrink-0 items-center justify-center rounded-lg bg-zinc-800 text-[10px] font-semibold text-zinc-400">MP4</div>
-                    <span class="truncate font-medium" :title="video.filename" x-text="video.filename"></span>
-                  </div>
-                </td>
-                <td class="px-4 py-3"><span class="rounded-full px-2 py-1 text-xs" :class="badge(video.channel_id)" x-text="channelName(video.channel_id)"></span></td>
-                <td class="px-4 py-3 text-zinc-300"><span class="block truncate" :title="video.title" x-text="video.title"></span></td>
-                <td class="px-4 py-3 tabular-nums" x-text="Number(video.file_size_mb).toFixed(1)"></td>
-                <td class="px-4 py-3 text-zinc-400" x-text="fmtTime(video.created_at)"></td>
-                <td class="max-w-[260px] px-4 py-3 align-top">
-                  <span class="rounded-full px-2 py-1 text-xs" :class="statusClass(video.status)" x-text="statusLabel(video.status)"></span>
-                  <p x-show="video.error_message"
-                     @click="expandedError = expandedError === video.id ? null : video.id"
-                     class="mt-1 cursor-pointer text-xs text-red-300"
-                     :class="expandedError === video.id ? 'whitespace-pre-wrap break-words' : 'line-clamp-2'"
-                     :title="expandedError === video.id ? 'Click to collapse' : 'Click to read the full error'"
-                     x-text="video.error_message"></p>
-                </td>
-                <td class="sticky right-0 z-10 min-w-[130px] whitespace-nowrap bg-zinc-950 px-4 py-3 align-top">
-                  <div class="flex flex-nowrap gap-2">
-                    <button type="button" x-show="video.status === 'queued'" @click="uploadNow(video)" :disabled="busyId === video.id"
-                      class="rounded-lg bg-emerald-400 px-3 py-1.5 text-xs font-semibold text-zinc-950 disabled:opacity-50">Upload Now</button>
-                    <button type="button" x-show="video.status === 'failed'" @click="retry(video)" :disabled="busyId === video.id" :title="video.error_message || 'Retry'"
-                      class="rounded-lg bg-amber-300 px-3 py-1.5 text-xs font-semibold text-zinc-950 disabled:opacity-50">Retry</button>
-                    <button type="button" x-show="video.status === 'queued' || video.status === 'failed'" @click="remove(video)" :disabled="busyId === video.id"
-                      class="rounded-lg bg-zinc-800 px-3 py-1.5 text-xs text-zinc-200 ring-1 ring-white/10 disabled:opacity-50">Delete</button>
-                  </div>
-                </td>
-              </tr>
-            </template>
-            <tr x-show="queue.length === 0">
-              <td colspan="7" class="px-4 py-10 text-center text-sm text-zinc-500">No videos in the queue.</td>
-            </tr>
-          </tbody>
-        </table>
+
+      <div x-show="folderId">
+        <div class="mb-4 flex flex-wrap items-center justify-between gap-3">
+          <button type="button" @click="folderId = ''" class="rounded-full px-4 py-2 text-sm text-zinc-200 ring-1 ring-white/10">Kembali</button>
+          <div class="flex items-center gap-3">
+            <p class="text-lg font-semibold" x-text="channelName(folderId)"></p>
+            <label class="cursor-pointer rounded-full bg-emerald-400 px-4 py-2 text-sm font-semibold text-zinc-950">
+              <span x-text="localBusy ? 'Mengunggah…' : 'Upload dari lokal'"></span>
+              <input type="file" accept="video/mp4,.mp4" multiple class="hidden" :disabled="localBusy" @change="uploadLocal($event)">
+            </label>
+          </div>
+        </div>
+        <div class="grid grid-cols-2 gap-4 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-6">
+          <template x-for="video in folderVideos()" :key="'file-' + video.id">
+            <article class="min-w-0">
+              <div class="relative aspect-[9/16] overflow-hidden rounded-xl bg-zinc-900 ring-1 ring-white/10">
+                <img :src="'/api/videos/' + video.id + '/thumb'" alt="" class="h-full w-full object-cover" @error="$el.style.display='none'">
+                <span class="absolute left-2 top-2 rounded-full px-2 py-0.5 text-[10px]" :class="statusClass(video.status)" x-text="statusLabel(video.status)"></span>
+              </div>
+              <p class="mt-2 truncate text-xs text-zinc-200" :title="video.filename" x-text="video.filename"></p>
+              <p x-show="video.error_message" class="mt-1 line-clamp-2 text-[11px] text-red-300" x-text="video.error_message"></p>
+              <div class="mt-2 flex flex-wrap gap-1">
+                <button type="button" x-show="video.status === 'queued'" @click="uploadNow(video)" :disabled="busyId === video.id"
+                  class="rounded-lg bg-emerald-400 px-2 py-1 text-[11px] font-semibold text-zinc-950 disabled:opacity-50">Upload Now</button>
+                <button type="button" x-show="video.status === 'failed'" @click="retry(video)" :disabled="busyId === video.id"
+                  class="rounded-lg bg-amber-300 px-2 py-1 text-[11px] font-semibold text-zinc-950 disabled:opacity-50">Retry</button>
+                <button type="button" x-show="video.status === 'queued' || video.status === 'failed' || video.status === 'blocked'" @click="remove(video)" :disabled="busyId === video.id"
+                  class="rounded-lg bg-zinc-800 px-2 py-1 text-[11px] text-zinc-200 ring-1 ring-white/10 disabled:opacity-50">Delete</button>
+              </div>
+            </article>
+          </template>
+        </div>
+        <p x-show="folderVideos().length === 0" class="rounded-2xl border border-dashed border-white/10 px-4 py-10 text-center text-sm text-zinc-500">Folder ini kosong. Upload dari lokal untuk menambah stok.</p>
       </div>
+    </section>
+
+    <section x-show="tab === 'progress'" class="mt-4">
+      <p class="mb-3 text-xs text-zinc-500">Slot yang sudah lewat tidak dikejar. Upload mulai 1 jam sebelum jam tayang, lalu YouTube yang menayangkan.</p>
+      <p x-show="missedCount()" class="mb-3 text-sm text-zinc-500" x-text="missedCount() + ' slot hari ini sudah lewat.'"></p>
+      <div class="grid gap-3 md:grid-cols-2 xl:grid-cols-3">
+        <template x-for="item in progressItems()" :key="item.channel_id + item.publish_at">
+          <article class="rounded-2xl border px-4 py-3" :class="progressClass(item.state)">
+            <div class="flex items-center justify-between gap-3">
+              <p class="font-medium" x-text="item.label"></p>
+              <span class="rounded-full px-2 py-0.5 text-[11px]" :class="progressBadge(item.state)" x-text="progressLabel(item.state)"></span>
+            </div>
+            <p class="mt-2 truncate text-sm text-zinc-200" x-text="item.filename || 'Belum ada stok'"></p>
+            <p class="mt-1 text-xs text-zinc-400">Tayang <span x-text="fmtTime(item.publish_at)"></span> · upload <span x-text="fmtTime(item.upload_at)"></span></p>
+            <div x-show="item.state === 'sedang_upload'" class="mt-3 h-1.5 overflow-hidden rounded-full bg-zinc-800">
+              <div class="h-full w-2/3 animate-pulse rounded-full bg-amber-300"></div>
+            </div>
+          </article>
+        </template>
+      </div>
+      <p x-show="progressItems().length === 0" class="rounded-2xl border border-dashed border-white/10 px-4 py-8 text-center text-sm text-zinc-500">Belum ada jadwal yang aktif.</p>
     </section>
 
     <section x-show="tab === 'archive'" class="mt-4">
@@ -245,13 +262,14 @@
         <button type="button" @click="openAdd()" class="rounded-full bg-zinc-100 px-4 py-2 text-sm font-semibold text-zinc-950">Add New Channel</button>
         <button type="button" @click="save()" :disabled="!dirty || saving" class="rounded-full bg-emerald-400 px-4 py-2 text-sm font-semibold text-zinc-950 disabled:opacity-40">Save Changes</button>
         <button type="button" @click="discard()" :disabled="!dirty" class="rounded-full px-4 py-2 text-sm text-zinc-300 ring-1 ring-white/10 disabled:opacity-40">Discard</button>
-        <p class="text-xs text-zinc-500">Times use Asia/Jakarta. A passed slot still runs after a reboot until today's upload count catches up. Manual Upload Now does not wait for a slot.</p>
+        <p class="text-xs text-zinc-500">Waktu pakai Asia/Jakarta. Slot yang sudah lewat tidak dikejar. Upload terjadwal mulai 1 jam sebelumnya. Upload Now tetap langsung.</p>
       </div>
       <div class="grid gap-4">
         <template x-for="ch in channels" :key="ch.id">
           <article class="rounded-2xl border border-white/10 bg-zinc-900/80 p-4">
             <div class="flex flex-col gap-3 sm:flex-row sm:items-start sm:justify-between">
               <div>
+                <p class="text-xs uppercase tracking-wide text-emerald-300" x-text="channelName(ch.id)"></p>
                 <input x-model="ch.name" @input="dirty = true" class="w-full bg-transparent text-lg font-semibold outline-none" aria-label="Channel name">
                 <p class="text-xs text-zinc-500"><span class="font-mono" x-text="ch.id"></span> · YouTube Shorts · <span x-text="uploadedToday(ch.id) + ' / ' + ch.max_daily_uploads + ' uploaded today'"></span></p>
               </div>
@@ -298,6 +316,15 @@
         </template>
         <p x-show="channels.length === 0" class="rounded-2xl border border-dashed border-white/10 px-4 py-10 text-center text-sm text-zinc-500">No channels yet.</p>
       </div>
+    </section>
+
+    <section x-show="tab === 'access-lock'" class="mt-4 max-w-sm">
+      <form @submit.prevent="unlockAccess()" class="rounded-2xl border border-white/10 bg-zinc-900/80 p-4">
+        <p class="text-sm font-medium">Password Access Control</p>
+        <input x-model="accessPassword" type="password" autocomplete="off" class="mt-3 w-full rounded-lg border border-white/10 bg-zinc-950 px-3 py-2 text-sm" placeholder="Password">
+        <p x-show="accessDenied" class="mt-2 text-xs text-red-300">Password salah.</p>
+        <button type="submit" class="mt-3 rounded-full bg-emerald-400 px-4 py-2 text-sm font-semibold text-zinc-950">Buka</button>
+      </form>
     </section>
 
     <section x-show="tab === 'access'" class="mt-4">
@@ -376,6 +403,8 @@
   </div>
 
   <script>
+    const ACCESS_PASSWORD = '100204';
+
     function dashboard() {
       return {
         tab: 'queue',
@@ -384,12 +413,17 @@
         archive: [],
         channels: [],
         dirty: false,
-        channelFilter: '',
+        folderId: '',
+        localBusy: false,
+        coverFailed: {},
         archiveChannel: '',
         archiveQuery: '',
         scanning: false,
         saving: false,
         access: { you: null, entries: [] },
+        accessUnlocked: false,
+        accessPassword: '',
+        accessDenied: false,
         accessDirty: false,
         accessSaving: false,
         newAccess: { ip: '', name: '' },
@@ -437,7 +471,6 @@
         },
         async refreshQueue() {
           const params = new URLSearchParams({ view: 'queue' });
-          if (this.channelFilter) params.set('channel_id', this.channelFilter);
           this.queue = await this.loadVideos(params);
         },
         async refreshArchive() {
@@ -457,6 +490,21 @@
           if (!res.ok) return;
           const body = await res.json();
           this.channels = (body.channels || []).map(hydrate);
+        },
+        openAccess() {
+          this.tab = this.accessUnlocked ? 'access' : 'access-lock';
+          this.accessPassword = '';
+          this.accessDenied = false;
+        },
+        unlockAccess() {
+          if (this.accessPassword === ACCESS_PASSWORD) {
+            this.accessUnlocked = true;
+            this.accessDenied = false;
+            this.accessPassword = '';
+            this.tab = 'access';
+            return;
+          }
+          this.accessDenied = true;
         },
         async refreshAccess() {
           const res = await fetch('/api/allowed-ips', { cache: 'no-store' });
@@ -675,12 +723,88 @@
         },
         channelOptions() {
           const map = new Map();
-          for (const ch of (this.summary && this.summary.channels) || []) map.set(ch.id, ch.name);
-          for (const ch of this.channels) map.set(ch.id, ch.name);
+          for (const ch of this.channels) map.set(ch.id, ch.label || ch.name);
+          for (const ch of (this.summary && this.summary.channels) || []) map.set(ch.id, ch.label || ch.name);
           for (const video of this.queue.concat(this.archive)) {
             if (!map.has(video.channel_id)) map.set(video.channel_id, video.channel_id);
           }
           return Array.from(map, ([id, name]) => ({ id, name }));
+        },
+        folderVideos() {
+          return this.queue.filter((video) => video.channel_id === this.folderId);
+        },
+        folderCount(id) {
+          return this.queue.filter((video) => video.channel_id === id).length;
+        },
+        folderCover(id) {
+          const video = this.queue.find((item) => item.channel_id === id);
+          return video ? '/api/videos/' + video.id + '/thumb' : '';
+        },
+        progressItems() {
+          const skip = { lewat: true, selesai: true };
+          return ((this.summary && this.summary.board) || []).filter((item) => !skip[item.state]);
+        },
+        missedCount() {
+          return ((this.summary && this.summary.board) || []).filter((item) => item.state === 'lewat').length;
+        },
+        notices() {
+          return (this.summary && this.summary.notices) || [];
+        },
+        progressLabel(state) {
+          const labels = {
+            lewat: 'Lewat',
+            menunggu: 'Siap upload',
+            sedang_upload: 'Sedang upload',
+            terjadwal: 'Terjadwal',
+            siap_tayang: 'Menunggu tayang',
+            selesai: 'Selesai',
+            diblokir: 'Diblokir'
+          };
+          return labels[state] || state;
+        },
+        progressClass(state) {
+          if (state === 'sedang_upload') return 'border-amber-400/50 bg-amber-500/10';
+          if (state === 'diblokir') return 'border-red-400/40 bg-red-500/10';
+          if (state === 'lewat') return 'border-white/5 bg-zinc-950/40';
+          if (state === 'siap_tayang' || state === 'selesai') return 'border-emerald-400/30 bg-emerald-500/10';
+          return 'border-white/10 bg-zinc-900/80';
+        },
+        progressBadge(state) {
+          if (state === 'sedang_upload') return 'bg-amber-300 text-zinc-950';
+          if (state === 'diblokir') return 'bg-red-400/20 text-red-100';
+          if (state === 'lewat') return 'bg-zinc-800 text-zinc-400';
+          if (state === 'menunggu') return 'bg-sky-400/20 text-sky-100';
+          return 'bg-zinc-800 text-zinc-200';
+        },
+        async uploadLocal(event) {
+          const files = Array.from(event.target.files || []);
+          event.target.value = '';
+          if (!files.length || !this.folderId) return;
+          this.localBusy = true;
+          this.error = '';
+          let sent = 0;
+          try {
+            for (const file of files) {
+              const body = new FormData();
+              body.append('channel_id', this.folderId);
+              body.append('title', file.name.replace(/\.mp4$/i, ''));
+              body.append('description', '');
+              body.append('tags', '[]');
+              body.append('privacy', 'public');
+              body.append('video_file', file, file.name);
+              const res = await fetch('/api/queue/ingest', { method: 'POST', body });
+              if (!res.ok) throw new Error(await readError(res));
+              sent += 1;
+            }
+            this.notice = sent + ' video masuk ke folder.';
+            await this.refreshSummary();
+            await this.refreshQueue();
+          } catch (err) {
+            this.error = err.message || 'Upload lokal gagal';
+            if (sent) await this.refreshQueue();
+          } finally {
+            this.localBusy = false;
+          }
         },
         channelName(id) {
           const found = this.channelOptions().find((ch) => ch.id === id);
@@ -724,15 +848,16 @@
         statusClass(status) {
           if (status === 'queued') return 'bg-sky-500/15 text-sky-200';
           if (status === 'uploading') return 'bg-amber-500/20 text-amber-100';
-          if (status === 'failed') return 'bg-red-500/20 text-red-100';
+          if (status === 'failed' || status === 'blocked') return 'bg-red-500/20 text-red-100';
           if (status === 'uploaded_pending_archive') return 'bg-orange-500/20 text-orange-100';
           return 'bg-emerald-500/15 text-emerald-100';
         },
         statusLabel(status) {
           const labels = {
-            queued: 'Queued',
-            uploading: 'Uploading',
-            failed: 'Failed',
+            queued: 'Stok',
+            uploading: 'Sedang upload',
+            failed: 'Gagal',
+            blocked: 'Diblokir',
             uploaded_pending_archive: 'Pending archive',
             archived: 'Archived'
           };

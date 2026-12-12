@@ -16,6 +16,7 @@ STATUSES = (
     "uploaded_pending_archive",
     "archived",
     "failed",
+    "blocked",
 )
 
 SCHEMA = """
@@ -35,7 +36,8 @@ CREATE TABLE IF NOT EXISTS videos (
             'uploading',
             'uploaded_pending_archive',
             'archived',
-            'failed'
+            'failed',
+            'blocked'
         )
     ),
     platform_video_url TEXT,
@@ -44,7 +46,8 @@ CREATE TABLE IF NOT EXISTS videos (
     error_message TEXT,
     created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
     uploaded_at DATETIME,
-    archived_at DATETIME
+    archived_at DATETIME,
+    publish_at DATETIME
 );
 
 CREATE INDEX IF NOT EXISTS idx_videos_status ON videos(status);
@@ -77,6 +80,28 @@ def parse_tags(raw: str | None) -> list[str]:
     return [str(item).strip() for item in data if str(item).strip()]
 
 
+def _migrate_videos(conn: sqlite3.Connection) -> None:
+    row = conn.execute("SELECT sql FROM sqlite_master WHERE type='table' AND name='videos'").fetchone()
+    if row is None:
+        return
+    columns = [info[1] for info in conn.execute("PRAGMA table_info(videos)")]
+    has_blocked = "blocked" in (row[0] or "")
+    has_publish = "publish_at" in columns
+    if has_blocked and has_publish:
+        return
+    if has_blocked and not has_publish:
+        conn.execute("ALTER TABLE videos ADD COLUMN publish_at DATETIME")
+        return
+    for index in ("idx_videos_status", "idx_videos_channel", "idx_videos_uploaded_at"):
+        conn.execute(f"DROP INDEX IF EXISTS {index}")
+    conn.execute("ALTER TABLE videos RENAME TO videos_old")
+    conn.executescript(SCHEMA)
+    shared = [name for name in columns if name != "publish_at"]
+    quoted = ", ".join(shared)
+    conn.execute(f"INSERT INTO videos ({quoted}) SELECT {quoted} FROM videos_old")
+    conn.execute("DROP TABLE videos_old")
+
+
 def clip_error(message: str) -> str:
     text = " ".join(message.split())
     if len(text) > 2000:
@@ -99,6 +124,7 @@ class Database:
         conn.execute("PRAGMA foreign_keys=ON")
         conn.execute("PRAGMA busy_timeout=30000")
         conn.executescript(SCHEMA)
+        _migrate_videos(conn)
         conn.commit()
         self._conn = conn
         logger.info("SQLite ready at {} (journal_mode={})", self.path, mode)
@@ -371,6 +397,40 @@ class Database:
             self.conn.commit()
             return cur.rowcount == 1
 
+    def set_publish_at(self, video_id: int, publish_at: str | None) -> None:
+        with self._lock:
+            self.conn.execute(
+                "UPDATE videos SET publish_at=? WHERE id=?",
+                (publish_at, video_id),
+            )
+            self.conn.commit()
+
+    def video_for_publish(self, channel_id: str, publish_at: str) -> dict[str, Any] | None:
+        with self._lock:
+            row = self.conn.execute(
+                """
+                SELECT * FROM videos
+                WHERE channel_id=? AND publish_at=?
+                  AND status IN ('uploading', 'uploaded_pending_archive', 'archived', 'blocked')
+                ORDER BY id DESC
+                LIMIT 1
+                """,
+                (channel_id, publish_at),
+            ).fetchone()
+            return dict(row) if row else None
+
+    def mark_blocked(self, video_id: int, message: str) -> None:
+        with self._lock:
+            self.conn.execute(
+                """
+                UPDATE videos
+                SET status='blocked', error_message=?
+                WHERE id=? AND status='uploading'
+                """,
+                (clip_error(message), video_id),
+            )
+            self.conn.commit()
+
     def mark_failed(self, video_id: int, message: str) -> None:
         with self._lock:
             self.conn.execute(
@@ -402,8 +462,8 @@ class Database:
             row = self.conn.execute("SELECT * FROM videos WHERE id=?", (video_id,)).fetchone()
             if row is None:
                 raise VideoNotFound(str(video_id))
-            if row["status"] not in {"queued", "failed"}:
-                raise VideoBusy("Only queued or failed videos can be deleted")
+            if row["status"] not in {"queued", "failed", "blocked"}:
+                raise VideoBusy("Only queued, failed, or blocked videos can be deleted")
             self.conn.execute("DELETE FROM videos WHERE id=?", (video_id,))
             self.conn.commit()
             return dict(row)

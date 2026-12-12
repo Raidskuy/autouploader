@@ -9,11 +9,11 @@ from pathlib import Path
 from apscheduler.schedulers.asyncio import AsyncIOScheduler
 from loguru import logger
 
-from core.config import Settings, is_inside
+from core.config import Settings, channel_label, is_inside
 from core.database import Database, VideoBusy, VideoNotFound
 from core.drive_archiver import DriveArchiver
 from core.queue_scanner import QueueScanner
-from uploaders.base import SessionExpiredError, UploadStepError
+from uploaders.base import ContentBlockedError, SessionExpiredError, UploadStepError
 from uploaders.youtube_shorts import YouTubeShortsUploader
 
 
@@ -23,15 +23,61 @@ def day_bounds(moment: datetime) -> tuple[str, str]:
     return start.isoformat(timespec="seconds"), end.isoformat(timespec="seconds")
 
 
-def slots_passed(upload_times: list[str], moment: datetime) -> int:
-    """How many of today's HH:MM slots are due (the clock has reached them)."""
+PREP_MINUTES = 60
+
+
+def slot_minutes(slot: str) -> int:
+    hour, minute = slot.split(":")
+    return int(hour) * 60 + int(minute)
+
+
+def in_prep_window(slot: str, moment: datetime, prep_minutes: int = PREP_MINUTES) -> bool:
+    """True only during the hour before a slot. A slot that already passed is skipped."""
     current = moment.hour * 60 + moment.minute
-    count = 0
-    for raw in upload_times:
-        hour, minute = raw.split(":")
-        if int(hour) * 60 + int(minute) <= current:
-            count += 1
-    return count
+    slot_at = slot_minutes(slot)
+    start = (slot_at - prep_minutes) % (24 * 60)
+    if start < slot_at:
+        return start <= current < slot_at
+    return current >= start or current < slot_at
+
+
+def publish_moment(moment: datetime, slot: str) -> datetime:
+    hour, minute = slot.split(":")
+    target = moment.replace(hour=int(hour), minute=int(minute), second=0, microsecond=0)
+    if target <= moment:
+        target += timedelta(days=1)
+    return target
+
+
+def board_occurrences(moment: datetime, upload_times: list[str]) -> list[datetime]:
+    """Today's publish times, plus tomorrow's slot when its prep hour has already started."""
+    start = moment.replace(hour=0, minute=0, second=0, microsecond=0)
+    found: list[datetime] = []
+    for offset in (0, 1):
+        day = start + timedelta(days=offset)
+        for slot in upload_times:
+            hour, minute = slot.split(":")
+            publish = day.replace(hour=int(hour), minute=int(minute), second=0, microsecond=0)
+            prep = publish - timedelta(minutes=PREP_MINUTES)
+            if offset == 0 or prep <= moment < publish:
+                found.append(publish)
+    found.sort()
+    return found
+
+
+def _slot_state(now: datetime, publish: datetime, assigned: dict | None, active: dict, channel_id: str, stamp: str) -> str:
+    status = assigned["status"] if assigned else ""
+    if status in {"uploaded_pending_archive", "archived"}:
+        return "siap_tayang" if now < publish else "selesai"
+    if status == "blocked":
+        return "diblokir"
+    if status == "uploading" or (active.get("channel_id") == channel_id and active.get("publish_at") == stamp):
+        return "sedang_upload"
+    if now >= publish:
+        return "lewat"
+    if publish - timedelta(minutes=PREP_MINUTES) <= now < publish:
+        return "menunggu"
+    return "terjadwal"
 
 
 class UploaderScheduler:
@@ -54,6 +100,7 @@ class UploaderScheduler:
         self.last_error = ""
         self.blocked_channels: set[str] = set()
         self.consecutive_failures: dict[str, int] = {}
+        self.active_video: dict | None = None
 
     async def start(self) -> None:
         interrupted = self.db.reset_interrupted_uploads()
@@ -148,6 +195,7 @@ class UploaderScheduler:
             raise VideoBusy("This channel is not configured in channels.json")
         if channel.platform != "youtube_shorts":
             raise VideoBusy(f"No uploader is configured for platform {channel.platform}")
+        self.db.set_publish_at(video_id, None)
         if not self.db.mark_uploading(video_id):
             raise VideoBusy("This video is already being uploaded")
         self.blocked_channels.discard(video["channel_id"])
@@ -193,6 +241,7 @@ class UploaderScheduler:
                 if self.active_jobs == 0 and not self.upload_lock.locked():
                     self.worker_status = "idle"
                     self.worker_detail = ""
+                    self.active_video = None
 
     async def _dispatch(self, job: dict) -> None:
         kind = job.get("type")
@@ -233,12 +282,23 @@ class UploaderScheduler:
             return
         profile = self.settings.profiles_dir / channel.id
         self.worker_status = "uploading"
-        self.worker_detail = f"{channel.id} · {video['filename']}"
+        label = channel_label(channel.id, channel.name)
+        self.worker_detail = f"{label} · {video['filename']}"
+        self.active_video = {
+            "channel_id": channel.id,
+            "label": label,
+            "filename": video["filename"],
+            "publish_at": video.get("publish_at") or "",
+            "phase": "uploading",
+        }
         if channel.platform != "youtube_shorts":
             self._fail(video, channel.id, f"Unsupported platform {channel.platform}", session=False)
             return
         try:
             url = await self.uploader.upload(video, channel, profile)
+        except ContentBlockedError as exc:
+            self._leave_blocked(video, str(exc))
+            return
         except SessionExpiredError as exc:
             self._fail(video, channel.id, str(exc), session=True)
             return
@@ -285,13 +345,19 @@ class UploaderScheduler:
             logger.error("Upload failed for {} on {}: {}", video["filename"], channel_id, message)
         self.last_error = message
 
+    def _leave_blocked(self, video: dict, message: str) -> None:
+        self.db.mark_blocked(video["id"], message)
+        self.last_error = message
+        logger.warning("Left a blocked video in place: {} ({})", video["filename"], message)
+
     def _enqueue_due_if_idle(self) -> None:
         if self.active_jobs > 0 or self.upload_lock.locked():
             return
         found = self._find_due()
         if found is None:
             return
-        video, channel = found
+        video, channel, publish_at = found
+        self.db.set_publish_at(video["id"], publish_at)
         if not self.db.mark_uploading(video["id"]):
             return
         self._enqueue(
@@ -304,7 +370,7 @@ class UploaderScheduler:
         )
         logger.info("Scheduled upload for {} ({})", video["filename"], channel.id)
 
-    def _find_due(self) -> tuple[dict, object] | None:
+    def _find_due(self) -> tuple[dict, object, str] | None:
         now = self.settings.now()
         start, end = day_bounds(now)
         for channel in self.settings.load_channels():
@@ -313,16 +379,53 @@ class UploaderScheduler:
             if channel.id in self.blocked_channels:
                 logger.debug("Skipping {}: scheduled uploads are paused", channel.id)
                 continue
-            passed = slots_passed(channel.upload_times, now)
-            if passed <= 0:
-                continue
             done = self.db.count_uploaded_between(start, end, channel.id)
-            if done >= channel.max_daily_uploads or done >= passed:
+            if done >= channel.max_daily_uploads:
                 continue
-            video = self.db.oldest_queued(channel.id)
-            if video is not None:
-                return video, channel
+            open_slots = [slot for slot in channel.upload_times if in_prep_window(slot, now)]
+            open_slots.sort(key=lambda slot: publish_moment(now, slot))
+            for slot in open_slots:
+                publish = publish_moment(now, slot).isoformat(timespec="seconds")
+                if self.db.video_for_publish(channel.id, publish) is not None:
+                    continue
+                video = self.db.oldest_queued(channel.id)
+                if video is not None:
+                    return video, channel, publish
         return None
+
+    def schedule_board(self) -> list[dict]:
+        now = self.settings.now()
+        active = self.active_video or {}
+        rows: list[dict] = []
+        for channel in self.settings.load_channels():
+            if not channel.enabled:
+                continue
+            label = channel_label(channel.id, channel.name)
+            upcoming = self.db.oldest_queued(channel.id)
+            claimed_next = False
+            for publish in board_occurrences(now, channel.upload_times):
+                stamp = publish.isoformat(timespec="seconds")
+                assigned = self.db.video_for_publish(channel.id, stamp)
+                state = _slot_state(now, publish, assigned, active, channel.id, stamp)
+                filename = ""
+                if assigned is not None:
+                    filename = assigned["filename"]
+                elif state in {"menunggu", "sedang_upload"} or (state == "terjadwal" and not claimed_next):
+                    filename = upcoming["filename"] if upcoming else ""
+                    if state in {"menunggu", "terjadwal"}:
+                        claimed_next = True
+                rows.append(
+                    {
+                        "channel_id": channel.id,
+                        "label": label,
+                        "publish_at": stamp,
+                        "upload_at": (publish - timedelta(minutes=PREP_MINUTES)).isoformat(timespec="seconds"),
+                        "state": state,
+                        "filename": filename,
+                    }
+                )
+        rows.sort(key=lambda item: item["publish_at"])
+        return rows
 
     def _enqueue(self, job: dict) -> None:
         self.active_jobs += 1

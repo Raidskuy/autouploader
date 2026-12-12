@@ -15,6 +15,10 @@ class SessionExpiredError(Exception):
     """YouTube redirected to the Google login page."""
 
 
+class ContentBlockedError(Exception):
+    """YouTube rejected the video. Leave it in place and tell the dashboard."""
+
+
 class UploadStepError(Exception):
     """A named upload step failed. The scheduler records this and keeps running."""
 
