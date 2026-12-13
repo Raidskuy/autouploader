@@ -477,26 +477,32 @@ class YouTubeShortsUploader(BaseUploader):
 
     async def _expand_schedule(self, page) -> None:
         panel = page.locator("ytcp-video-visibility-select")
-        candidates = (
-            page.locator("tp-yt-paper-radio-button[name='SCHEDULE']").first,
-            page.locator("#schedule-radio-button").first,
-            panel.locator("#second-container").first,
-            panel.get_by_text(_SCHEDULE_RE).first,
-        )
-        for candidate in candidates:
+        radio = panel.locator("tp-yt-paper-radio-button[name='SCHEDULE']").first
+        if not await _has_locator(radio):
+            radio = page.locator("#schedule-radio-button").first
+        label = panel.get_by_text(_SCHEDULE_RE).first
+        target = radio if await _has_locator(radio) else label
+        await _click_locator(target)
+        await page.wait_for_timeout(500)
+        if not await _schedule_section_ready(page, radio):
+            for extra in (
+                radio.locator("#radioContainer").first,
+                radio.locator("#offRadio").first,
+                panel.locator("#second-container").first,
+                label,
+            ):
+                if await _schedule_section_ready(page, radio):
+                    break
+                if await _has_locator(extra):
+                    await _click_locator(extra)
+                    await page.wait_for_timeout(500)
+        if not await self._datepicker_trigger_visible(page):
             try:
-                if not await candidate.count():
-                    continue
-            except Exception:
-                continue
-            await _click_locator(candidate)
-            if await self._datepicker_trigger_visible(page):
-                return
-        trigger = _visible_datepicker(page)
-        try:
-            await trigger.wait_for(state="visible", timeout=8_000)
-        except Exception as exc:
-            raise UploadStepError("schedule", "Schedule section did not show the date field") from exc
+                await _visible_datepicker(page).wait_for(state="visible", timeout=8_000)
+            except Exception as exc:
+                raise UploadStepError("schedule", "Schedule section did not show the date field") from exc
+        if await _has_locator(radio) and not await _is_checked(radio):
+            raise UploadStepError("schedule", "Schedule was not selected")
 
     async def _datepicker_trigger_visible(self, page) -> bool:
         try:
@@ -509,48 +515,56 @@ class YouTubeShortsUploader(BaseUploader):
         trigger = _visible_datepicker(page)
         await trigger.wait_for(state="visible", timeout=8_000)
         await _click_locator(trigger)
-        picker = page.locator("ytcp-date-picker").locator("visible=true").first
-        await picker.wait_for(state="visible", timeout=8_000)
-        if await _fill_date_input(picker, publish_at):
+        popup = page.locator(_DATE_POPUP_SELECTOR).first
+        try:
+            await popup.wait_for(state="visible", timeout=8_000)
+        except Exception as exc:
+            raise UploadStepError("schedule", "Date dropdown did not open") from exc
+        field = page.locator(
+            "ytcp-date-picker input:visible, "
+            "tp-yt-iron-dropdown:visible input, "
+            "#second-container #datepicker-trigger input:visible"
+        ).first
+        if await _has_locator(field):
+            await _fill_date_field(page, field, publish_at)
             return
-        now = datetime.now(publish_at.tzinfo)
-        if (publish_at.year, publish_at.month) != (now.year, now.month):
-            forward = picker.locator("#navigate-forward").locator("visible=true").first
-            if await forward.count():
-                await forward.click()
         day = str(publish_at.day)
-        cells = picker.locator(".day, button, tp-yt-paper-button").locator("visible=true")
+        cells = page.locator(
+            "tp-yt-iron-dropdown:visible .calendar .day, "
+            "tp-yt-iron-dropdown:visible .day, "
+            "ytcp-date-picker .calendar .day"
+        ).locator("visible=true")
         count = await cells.count()
         for index in range(count):
             cell = cells.nth(index)
             text = " ".join((await cell.inner_text()).split())
             if text == day:
                 await cell.click()
+                await page.keyboard.press("Enter")
                 return
         raise UploadStepError("schedule", f"Could not select {publish_at.date()} on the YouTube calendar")
 
     async def _pick_schedule_time(self, page, publish_at: datetime) -> None:
         typed = publish_at.strftime("%H:%M")
         field = page.locator("#time-of-day-container input").locator("visible=true").first
-        if not await field.count():
-            field = page.locator("#second-container ytcp-time-of-day-picker input, #second-container #time-of-day-trigger input").locator("visible=true").first
-        if await field.count():
-            await field.click()
-            await field.fill(typed)
-            await field.press("Enter")
+        if not await _has_locator(field):
+            field = page.locator(
+                "#second-container ytcp-time-of-day-picker input, #second-container input"
+            ).locator("visible=true").first
+        if await _has_locator(field):
+            await _fill_time_field(field, typed)
             return
         opener = page.locator("#second-container #time-of-day-trigger").locator("visible=true").first
-        if await opener.count():
+        if await _has_locator(opener):
             await _click_locator(opener)
-            opened = page.locator("ytcp-time-of-day-picker input").locator("visible=true").first
-            if await opened.count():
-                await opened.fill(typed)
-                await opened.press("Enter")
+            opened = page.locator("ytcp-time-of-day-picker input, #time-of-day-container input").locator("visible=true").first
+            if await _has_locator(opened):
+                await _fill_time_field(opened, typed)
                 return
         option = page.locator("tp-yt-paper-item").locator("visible=true").filter(
             has_text=re.compile(rf"^{re.escape(typed)}$")
         ).first
-        if await option.count():
+        if await _has_locator(option):
             await option.click()
             return
         raise UploadStepError("schedule", f"Could not set the YouTube publish time to {typed}")
@@ -821,8 +835,36 @@ def _local_storage_script(origins: list) -> str:
     )
 
 
+_DATE_POPUP_SELECTOR = (
+    "ytcp-date-picker tp-yt-iron-dropdown:visible, "
+    "ytcp-date-picker input:visible, "
+    "tp-yt-iron-dropdown:visible input, "
+    "tp-yt-iron-dropdown:visible .calendar"
+)
+
+
 def _visible_datepicker(page):
     return page.locator("#second-container #datepicker-trigger, #datepicker-trigger").locator("visible=true").first
+
+
+async def _has_locator(locator) -> bool:
+    try:
+        return bool(await locator.count())
+    except Exception:
+        return False
+
+
+async def _schedule_section_ready(page, radio) -> bool:
+    trigger = _visible_datepicker(page)
+    try:
+        visible = bool(await trigger.count()) and await trigger.is_visible()
+    except Exception:
+        visible = False
+    if not visible:
+        return False
+    if await _has_locator(radio):
+        return await _is_checked(radio)
+    return True
 
 
 async def _click_locator(locator) -> bool:
@@ -841,24 +883,30 @@ async def _click_locator(locator) -> bool:
             return False
 
 
-async def _fill_date_input(picker, publish_at: datetime) -> bool:
-    field = picker.locator("input").locator("visible=true").first
+async def _fill_date_field(page, field, publish_at: datetime) -> None:
+    placeholder = await field.get_attribute("placeholder") or ""
+    current = ""
     try:
-        if not await field.count():
-            return False
-        placeholder = await field.get_attribute("placeholder") or ""
-        current = ""
-        try:
-            current = await field.input_value()
-        except Exception:
-            current = ""
-        text = _format_studio_date(publish_at, f"{placeholder} {current}")
-        await field.click()
-        await field.fill(text)
-        await field.press("Enter")
-        return True
+        current = await field.input_value()
     except Exception:
-        return False
+        current = ""
+    text = _format_studio_date(publish_at, f"{placeholder} {current}")
+    await field.click()
+    await field.fill(text)
+    await field.press("Enter")
+    dropdown = page.locator("ytcp-date-picker tp-yt-iron-dropdown, tp-yt-iron-dropdown").locator("visible=true").first
+    try:
+        if await dropdown.count() and await dropdown.is_visible():
+            await field.press("Escape")
+    except Exception:
+        return
+
+
+async def _fill_time_field(field, typed: str) -> None:
+    await field.click()
+    await field.fill(typed)
+    await field.press("Enter")
+    await field.press("Tab")
 
 
 _ID_MONTHS = ("Jan", "Feb", "Mar", "Apr", "Mei", "Jun", "Jul", "Agu", "Sep", "Okt", "Nov", "Des")
