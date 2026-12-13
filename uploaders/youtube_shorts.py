@@ -134,15 +134,13 @@ class YouTubeShortsUploader(BaseUploader):
                 await self._wait_until_publishable(page)
 
                 step = "publish"
-                url = await self._extract_url(page)
+                video_id = await self._capture_video_id(page)
                 await self._publish(page)
                 self._raise_if_blocked(await self._body_text(page))
-                url = await self._extract_url(page) or url
-                if not url:
-                    logger.warning("Published {} but no video URL was visible", path.name)
-                else:
-                    logger.info("YouTube URL for {}: {}", path.name, url)
-                return url or ""
+                video_id = await self._capture_video_id(page) or video_id
+                url = await self._verify_not_draft(page, profile_dir, metadata["title"], video_id)
+                logger.info("YouTube URL for {}: {}", path.name, url)
+                return url
             except ContentBlockedError:
                 await self._screenshot(page, channel.id, step)
                 raise
@@ -677,45 +675,109 @@ class YouTubeShortsUploader(BaseUploader):
         raise UploadStepError("publish", "Timed out waiting for the video file to finish uploading")
 
     async def _publish(self, page) -> None:
+        """Click Schedule/Publish and confirm checks. Dialog closure is not success."""
         await self._wait_for_upload_transfer(page)
         button = page.locator("#done-button").locator("visible=true").first
-        clicked = False
         try:
-            await self._wait_enabled(page, "#done-button", timeout=5_000)
-            await button.click(timeout=8_000)
-            clicked = True
+            await button.wait_for(state="visible", timeout=15_000)
+            await self._wait_enabled(page, "#done-button")
+        except Exception as exc:
+            await self._save_publish_debug(page)
+            raise UploadStepError("publish", "Done button was not enabled") from exc
+        if not await page.evaluate(_ENABLED_JS, "#done-button"):
+            await self._save_publish_debug(page)
+            raise UploadStepError("publish", "Done button was not enabled")
+        await button.click(timeout=8_000)
+        await self._accept_check_dialogs(page)
+        await self._close_upload_dialogs(page)
+
+    async def _accept_check_dialogs(self, page) -> None:
+        """Confirm up to two 'checks still running' dialogs. Never dismiss them."""
+        for _ in range(2):
+            found = False
+            deadline = time.monotonic() + 6
+            while time.monotonic() < deadline:
+                if await self._confirm_publish_anyway(page):
+                    found = True
+                    break
+                await asyncio.sleep(0.4)
+            if not found:
+                return
+            await page.wait_for_timeout(500)
+
+    async def _close_upload_dialogs(self, page) -> None:
+        dialog = page.locator("ytcp-uploads-dialog").first
+        try:
+            if await dialog.count():
+                await dialog.wait_for(state="hidden", timeout=20_000)
         except Exception:
-            logger.warning("Done button was not enabled within 5s; waiting for processing to finish")
-        if not clicked:
+            logger.info("Upload dialog was still open after Schedule")
+        share = page.locator("ytcp-video-share-dialog").locator("visible=true").first
+        try:
+            if await share.count() and await share.is_visible():
+                close = page.locator("ytcp-video-share-dialog #close-button").locator("visible=true").first
+                if await close.count():
+                    await close.click(timeout=5_000)
+        except Exception:
+            logger.info("Share dialog stayed open")
+
+    async def _capture_video_id(self, page) -> str:
+        found = _youtube_id(await self._extract_url(page))
+        if found:
+            return found
+        links = page.locator("a[href*='/video/'], a[href*='youtu.be/'], a[href*='youtube.com/shorts/']")
+        try:
+            count = min(await links.count(), 8)
+        except Exception:
+            return ""
+        for index in range(count):
             try:
-                await self._wait_enabled(page, "#done-button")
-                await button.click(timeout=8_000)
-                clicked = True
+                href = await links.nth(index).get_attribute("href") or ""
             except Exception:
-                logger.warning("Done button id was not clickable; trying the publish label")
-        if not clicked:
-            label = page.get_by_role(
-                "button",
-                name=re.compile(r"^(Publish|Schedule|Publikasikan|Jadwalkan|Simpan)$", re.I),
-            ).first
+                continue
+            found = _youtube_id(href)
+            if found:
+                return found
+        return _youtube_id(page.url)
+
+    async def _verify_not_draft(self, page, profile_dir: Path, title: str, video_id: str) -> str:
+        """Success only when the Studio row is Scheduled or Public, never merely because a dialog closed."""
+        base = _read_channel_base(profile_dir)
+        if not base:
+            await self._save_draft_debug(page, video_id)
+            raise UploadStepError("publish", _DRAFT_FAIL)
+        for path in ("/videos/short", "/videos/upload"):
             try:
-                await label.click(timeout=8_000)
-            except Exception as exc:
-                raise UploadStepError("publish", "Done button was not clickable") from exc
-        deadline = time.monotonic() + 25
-        while time.monotonic() < deadline:
-            await self._confirm_publish_anyway(page)
-            try:
-                if await page.evaluate(_PUBLISH_CONFIRM_JS):
-                    return
+                await page.goto(f"{base}{path}", wait_until="domcontentloaded", timeout=45_000)
             except Exception:
-                pass
-            await asyncio.sleep(0.5)
-        await self._save_publish_debug(page)
-        raise UploadStepError(
-            "publish",
-            "Publish confirmation did not appear. The video may still be a draft.",
-        )
+                logger.info("Could not open Studio list {}", path)
+                continue
+            deadline = time.monotonic() + 15
+            while time.monotonic() < deadline:
+                info = await page.evaluate(_ROW_VISIBILITY_JS, {"videoId": video_id, "title": title})
+                if isinstance(info, dict) and (info.get("visibility") or ""):
+                    visibility = str(info.get("visibility") or "")
+                    if _DRAFT_WORD.search(visibility):
+                        await self._save_draft_debug(page, video_id)
+                        raise UploadStepError("publish", _DRAFT_FAIL)
+                    if _LIVE_VISIBILITY.search(visibility):
+                        found = _youtube_id(str(info.get("href") or "")) or video_id
+                        if found:
+                            return f"https://youtu.be/{found}"
+                        return f"{base}{path}"
+                await asyncio.sleep(1)
+        await self._save_draft_debug(page, video_id)
+        raise UploadStepError("publish", _DRAFT_FAIL)
+
+    async def _save_draft_debug(self, page, video_id: str) -> None:
+        safe = re.sub(r"[^A-Za-z0-9_-]+", "_", video_id or "unknown")
+        target = self.settings.data_dir / f"debug_draft_{safe}.png"
+        try:
+            target.parent.mkdir(parents=True, exist_ok=True)
+            await page.screenshot(path=str(target), full_page=False)
+            logger.error("Saved draft verification screenshot to {}", target)
+        except Exception:
+            logger.exception("Could not save {}", target)
 
     async def _save_publish_debug(self, page) -> None:
         target = self.settings.data_dir / "debug_publish_fail.png"
@@ -1235,6 +1297,18 @@ _FOR_KIDS_RE = re.compile(
     re.I,
 )
 _SCHEDULE_RE = re.compile(r"^(Schedule|Jadwalkan)$", re.I)
+_YOUTUBE_ID_RE = re.compile(
+    r"(?:youtu\.be/|youtube\.com/(?:watch\?v=|shorts/|embed/)|/video/)([A-Za-z0-9_-]{11})"
+)
+_DRAFT_WORD = re.compile(r"\bdraft\b|\bdraf\b", re.I)
+_LIVE_VISIBILITY = re.compile(
+    r"scheduled|dijadwalkan|\bpublic\b|\bpublik\b|unlisted|tidak publik|tidak tercantum",
+    re.I,
+)
+_DRAFT_FAIL = (
+    "Upload landed in Draft instead of Scheduled/Public. "
+    "A Draft was left in YouTube Studio. The local file was kept so you can retry."
+)
 _ANYWAY_RE = re.compile(
     r"Publish anyway|Schedule anyway|Tetap publikasikan|Tetap jadwalkan",
     re.I,
@@ -1267,28 +1341,69 @@ def _limit_tags(tags: list[str]) -> list[str]:
     return cleaned
 
 
-_PUBLISH_CONFIRM_JS = r"""() => {
-    const text = (document.body && document.body.innerText) || '';
-    const lower = text.toLowerCase();
-    const shown = (el) => {
-        if (!el || !el.isConnected) return false;
-        if (el.hasAttribute('hidden') || el.getAttribute('aria-hidden') === 'true') return false;
-        const style = window.getComputedStyle(el);
-        if (style.display === 'none' || style.visibility === 'hidden') return false;
-        const rect = el.getBoundingClientRect();
-        return rect.width > 0 && rect.height > 0;
+def _youtube_id(value: str) -> str:
+    match = _YOUTUBE_ID_RE.search(value or "")
+    return match.group(1) if match else ""
+
+
+_ROW_VISIBILITY_JS = r"""({ videoId, title }) => {
+    const norm = (value) => (value || '').replace(/\s+/g, ' ').trim();
+    const wanted = norm(title).toLowerCase();
+    const deepText = (node) => {
+        const chunks = [];
+        const visit = (current) => {
+            if (!current) return;
+            if (current.shadowRoot) visit(current.shadowRoot);
+            for (const child of current.childNodes || []) {
+                if (child.nodeType === 3) chunks.push(child.textContent || '');
+                else visit(child);
+            }
+        };
+        visit(node);
+        return norm(chunks.join(' '));
     };
-    const share = document.querySelector('ytcp-video-share-dialog');
-    if (shown(share)) return true;
-    const uploads = document.querySelector('ytcp-uploads-dialog');
-    const confirm = document.querySelector('ytcp-confirmation-dialog');
-    const uploadsOpen = shown(uploads);
-    const confirmOpen = shown(confirm);
-    const toasted = /video published|video scheduled|video dipublikasikan|video dijadwalkan|dijadwalkan untuk|scheduled for/.test(lower);
-    if (toasted && !uploadsOpen && !confirmOpen) return true;
-    if (uploadsOpen || confirmOpen) return false;
-    if (/\bdraf\b|\bdraft\b/.test(lower)) return false;
-    return /scheduled|dijadwalkan|\bpublic\b|\bpublik\b|\bpending\b/.test(lower) || !shown(uploads);
+    const rows = [];
+    const walk = (node) => {
+        if (!node || !node.querySelectorAll) return;
+        node.querySelectorAll('ytcp-video-row').forEach((row) => rows.push(row));
+        node.querySelectorAll('*').forEach((el) => {
+            if (el.shadowRoot) walk(el.shadowRoot);
+        });
+    };
+    walk(document);
+    for (const row of rows) {
+        const links = [];
+        const collect = (node) => {
+            if (!node || !node.querySelectorAll) return;
+            node.querySelectorAll('a').forEach((link) => links.push(link.href || link.getAttribute('href') || ''));
+            node.querySelectorAll('*').forEach((el) => {
+                if (el.shadowRoot) collect(el.shadowRoot);
+            });
+        };
+        collect(row);
+        const href = links.find((item) => item && item.includes('/video/')) || links[0] || '';
+        const text = deepText(row);
+        const deepQuery = (node, selector) => {
+            if (!node || !node.querySelector) return null;
+            const found = node.querySelector(selector);
+            if (found) return found;
+            for (const el of node.querySelectorAll('*')) {
+                if (el.shadowRoot) {
+                    const inner = deepQuery(el.shadowRoot, selector);
+                    if (inner) return inner;
+                }
+            }
+            return null;
+        };
+        const titleNode = deepQuery(row, '#video-title, a#video-title, .video-title');
+        const titleText = titleNode ? norm(titleNode.innerText || titleNode.textContent).toLowerCase() : '';
+        const idHit = !!(videoId && (href.includes(videoId) || text.includes(videoId)));
+        const titleHit = !!(wanted && titleText === wanted);
+        if (!idHit && !titleHit) continue;
+        const visibilityNode = deepQuery(row, '#visibility, .tablecell-visibility, ytcp-video-visibility-cell');
+        return { visibility: deepText(visibilityNode || row), href };
+    }
+    return null;
 }"""
 
 

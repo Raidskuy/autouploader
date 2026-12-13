@@ -319,6 +319,15 @@ class UploaderScheduler:
             self._fail(video, channel.id, str(exc), session=False)
             return
 
+        if not str(url or "").strip():
+            self._fail(
+                video,
+                channel.id,
+                "Upload was not verified as Scheduled or Public. The local file was kept.",
+                session=False,
+            )
+            return
+
         uploaded_at = self.settings.now().isoformat(timespec="seconds")
         if not self.db.mark_uploaded(video_id, url or None, uploaded_at):
             logger.error("Upload finished but the row was not marked uploaded: {}", video_id)
@@ -339,7 +348,9 @@ class UploaderScheduler:
                 self.last_error = fresh["error_message"]
 
     def _fail(self, video: dict, channel_id: str, message: str, *, session: bool) -> None:
+        """Record the failure and leave the queued file on disk for a retry."""
         self.db.mark_failed(video["id"], message)
+        logger.error("Local file kept for retry: {}", video.get("filepath") or video.get("filename"))
         count = self.consecutive_failures.get(channel_id, 0) + 1
         self.consecutive_failures[channel_id] = count
         if session or count >= 3:
