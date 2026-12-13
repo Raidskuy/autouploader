@@ -40,6 +40,7 @@ from core.security import IpAllowList, IpWhitelistMiddleware, parse_ip
 
 TEMPLATES = Path(__file__).resolve().parent / "templates"
 _THUMB_LOCK = threading.Lock()
+_THUMB_TASKS: set[asyncio.Task] = set()
 _templates = Environment(
     loader=FileSystemLoader(TEMPLATES),
     autoescape=select_autoescape(["html"]),
@@ -396,9 +397,9 @@ def create_app() -> FastAPI:
                 size=parsed.written,
                 budget=budget,
             )
-            stored = request.app.state.settings.queue_dir / registered["channel_id"] / registered["filename"]
+            stored = Path(str(registered.pop("filepath", "")))
             if stored.is_file():
-                await asyncio.to_thread(_ensure_thumb, request.app.state.settings, int(registered["id"]), stored)
+                _schedule_thumb(request.app.state.settings, int(registered["id"]), stored)
             return registered
         except IngestRejected as exc:
             raise HTTPException(exc.status_code, exc.detail) from exc
@@ -580,6 +581,16 @@ def _safe_youtube_url(url: str | None) -> str:
     if parsed.scheme != "https" or parsed.netloc not in _YOUTUBE_HOSTS:
         return ""
     return url
+
+
+def _schedule_thumb(settings: Settings, video_id: int, source: Path) -> None:
+    """Extract a thumbnail after the ingest response has already been sent."""
+    task = asyncio.create_task(
+        asyncio.to_thread(_ensure_thumb, settings, video_id, source),
+        name=f"thumb-{video_id}",
+    )
+    _THUMB_TASKS.add(task)
+    task.add_done_callback(_THUMB_TASKS.discard)
 
 
 def _ensure_thumb(settings: Settings, video_id: int, source: Path) -> Path | None:

@@ -358,7 +358,13 @@ class QueueScanner:
             final_path.with_suffix(".json").unlink(missing_ok=True)
             raise
         logger.info("Ingested {} into queue/{}", filename, channel.id)
-        return {"status": "queued", "channel_id": channel.id, "filename": filename, "id": video_id}
+        return {
+            "status": "queued",
+            "channel_id": channel.id,
+            "filename": filename,
+            "id": video_id,
+            "filepath": resolved,
+        }
 
     def _rename_clean(self, path: Path) -> Path:
         """Give a stable queue file a readable name before it is registered or uploaded."""
