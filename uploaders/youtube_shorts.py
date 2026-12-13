@@ -39,11 +39,15 @@ VISIBILITY = {
     "private": "PRIVATE",
 }
 _DISMISS_RE = re.compile(r"^(Close|Dismiss|Got it|Continue|Tutup|Mengerti|Lanjutkan)$", re.I)
-_SCRIM_DISMISS_RE = re.compile(r"^(Close|Dismiss|Not now|Cancel|Tutup|Nanti|Batal|Got it|Mengerti)$", re.I)
-_UPLOAD_CHILD_DIALOGS = (
-    "ytcp-uploads-reuse-details-selection-dialog",
-    "ytcp-feature-discovery",
-    "ytcp-uploads-dialog tp-yt-paper-dialog tp-yt-paper-dialog",
+_OVERLAY_DISMISS_RE = re.compile(
+    r"^(Close|Dismiss|Got it|Not now|No thanks|Skip|Cancel|Tutup|Mengerti|Nanti|Lain kali|Lewati|Batal)$",
+    re.I,
+)
+_OVERLAY_ROOTS = (
+    "ytcp-feature-discovery, "
+    "ytcp-uploads-reuse-details-selection-dialog, "
+    "ytcp-dialog, "
+    "tp-yt-paper-dialog"
 )
 _CREATE_RE = re.compile(r"^(Create|Buat)$", re.I)
 _UPLOAD_ITEM_RE = re.compile(r"Upload videos?|Unggah video", re.I)
@@ -314,87 +318,6 @@ class YouTubeShortsUploader(BaseUploader):
             except Exception:
                 return
 
-    async def _clear_upload_dialog_scrim(self, page) -> None:
-        """Close a child popup whose scrim is blocking the metadata editor."""
-        if not await self._upload_scrim_blocking(page):
-            return
-        logger.info("Upload dialog scrim is covering the metadata editor")
-        for selector in _UPLOAD_CHILD_DIALOGS:
-            try:
-                dialogs = page.locator(selector)
-                count = await dialogs.count()
-            except Exception:
-                continue
-            for index in range(min(count, 3)):
-                dialog = dialogs.nth(index)
-                try:
-                    if not await dialog.is_visible():
-                        continue
-                except Exception:
-                    continue
-                buttons = dialog.get_by_role("button", name=_SCRIM_DISMISS_RE)
-                try:
-                    button_count = await buttons.count()
-                except Exception:
-                    button_count = 0
-                for button_index in range(min(button_count, 6)):
-                    button = buttons.nth(button_index)
-                    try:
-                        if not await button.is_visible():
-                            continue
-                        if await _is_upload_main_close(button):
-                            continue
-                        await button.click(timeout=2_000)
-                        await page.wait_for_timeout(300)
-                        break
-                    except Exception:
-                        continue
-                if not await self._upload_scrim_visible(page):
-                    return
-        if not await self._upload_scrim_visible(page):
-            return
-        await page.keyboard.press("Escape")
-        await page.wait_for_timeout(300)
-        if not await self._upload_dialog_open(page):
-            logger.warning("Escape closed the upload dialog while clearing the scrim")
-
-    async def _upload_scrim_blocking(self, page) -> bool:
-        if await self._upload_scrim_visible(page):
-            return True
-        for selector in _UPLOAD_CHILD_DIALOGS:
-            try:
-                node = page.locator(selector).first
-                if await node.count() and await node.is_visible():
-                    return True
-            except Exception:
-                continue
-        return False
-
-    async def _upload_scrim_visible(self, page) -> bool:
-        scrim = page.locator("ytcp-uploads-dialog .dialog-scrim")
-        try:
-            count = await scrim.count()
-        except Exception:
-            return False
-        for index in range(min(count, 4)):
-            try:
-                blocking = await scrim.nth(index).evaluate(
-                    """(el) => {
-                        const style = getComputedStyle(el);
-                        if (style.display === 'none' || style.visibility === 'hidden') return false;
-                        if (style.pointerEvents === 'none') return false;
-                        const opacity = parseFloat(style.opacity || '1');
-                        if (Number.isNaN(opacity) || opacity < 0.05) return false;
-                        const rect = el.getBoundingClientRect();
-                        return rect.width > 20 && rect.height > 20;
-                    }"""
-                )
-            except Exception:
-                continue
-            if blocking:
-                return True
-        return False
-
     async def _ensure_upload_dialog(self, page) -> bool:
         try:
             await page.locator(
@@ -493,6 +416,7 @@ class YouTubeShortsUploader(BaseUploader):
             raise UploadStepError("choose-file", f"Could not attach the video file: {exc}") from exc
 
     async def _fill_metadata(self, page, metadata: dict) -> None:
+        await _clear_all_scrims(page)
         title = page.locator("#title-textarea #textbox").first
         await title.wait_for(state="visible", timeout=120_000)
         await _replace_text(page, title, metadata["title"])
@@ -500,7 +424,6 @@ class YouTubeShortsUploader(BaseUploader):
         if await description.count():
             await _replace_text(page, description, metadata["description"])
         await self._set_audience(page, made_for_kids=bool(metadata["made_for_kids"]))
-        await self._clear_upload_dialog_scrim(page)
         await self._set_tags(page, metadata["tags"])
 
     async def _set_audience(self, page, *, made_for_kids: bool) -> None:
@@ -508,13 +431,13 @@ class YouTubeShortsUploader(BaseUploader):
         radio = page.locator(f"tp-yt-paper-radio-button[name='{name}']").first
         try:
             await radio.wait_for(state="attached", timeout=30_000)
-            await radio.click(timeout=8_000)
+            await _safe_click(page, radio, timeout=8_000)
         except Exception:
             logger.warning("Audience radio {} was not clickable; trying the label", name)
         if not await _is_checked(radio):
             pattern = _FOR_KIDS_RE if made_for_kids else _NOT_FOR_KIDS_RE
             label = page.get_by_text(pattern).first
-            await label.click(timeout=8_000)
+            await _safe_click(page, label, timeout=8_000)
         if not await _is_checked(radio):
             raise UploadStepError("metadata", "Audience was not selected")
 
@@ -526,13 +449,10 @@ class YouTubeShortsUploader(BaseUploader):
             if not await box.count() or not await box.is_visible():
                 toggle = page.locator("ytcp-video-metadata-editor #toggle-button, #toggle-button").first
                 if await toggle.count():
-                    try:
-                        await toggle.click(timeout=5_000)
-                    except Exception:
-                        await toggle.click(timeout=5_000, force=True)
+                    await _safe_click(page, toggle, timeout=5_000)
             await box.wait_for(state="visible", timeout=8_000)
             for tag in tags:
-                await box.click()
+                await _safe_click(page, box)
                 await box.fill(tag)
                 await box.press("Enter")
         except Exception as exc:
@@ -545,8 +465,7 @@ class YouTubeShortsUploader(BaseUploader):
             button = page.locator("#next-button").first
             await button.wait_for(state="visible", timeout=30_000)
             await self._wait_enabled(page, "#next-button")
-            await self._clear_upload_dialog_scrim(page)
-            await button.click()
+            await _safe_click(page, button)
             await page.wait_for_timeout(800)
         if not await self._visibility_visible(page):
             raise UploadStepError("wizard", "Visibility step did not appear")
@@ -629,7 +548,7 @@ class YouTubeShortsUploader(BaseUploader):
             cell = cells.nth(index)
             text = " ".join((await cell.inner_text()).split())
             if text == day:
-                await cell.click()
+                await _safe_click(page, cell)
                 await page.keyboard.press("Enter")
                 await _close_datepicker_backdrop(page)
                 return
@@ -668,7 +587,7 @@ class YouTubeShortsUploader(BaseUploader):
                 label = " ".join((await button.inner_text()).split())
                 if _CANCEL_RE.search(label):
                     continue
-                await button.click(timeout=5_000)
+                await _safe_click(page, button, timeout=5_000)
                 logger.info("Confirmed Schedule anyway on the content-check dialog")
                 return True
             except Exception:
@@ -676,7 +595,7 @@ class YouTubeShortsUploader(BaseUploader):
         label = dialog.get_by_role("button", name=_ANYWAY_RE).locator("visible=true").first
         try:
             if await label.count() and await label.is_visible():
-                await label.click(timeout=5_000)
+                await _safe_click(page, label, timeout=5_000)
                 logger.info("Confirmed Schedule anyway on the content-check dialog")
                 return True
         except Exception:
@@ -684,7 +603,7 @@ class YouTubeShortsUploader(BaseUploader):
         text = dialog.get_by_text(_ANYWAY_RE).locator("visible=true").first
         try:
             if await text.count() and await text.is_visible():
-                await text.click(timeout=5_000)
+                await _safe_click(page, text, timeout=5_000)
                 logger.info("Confirmed Schedule anyway on the content-check dialog")
                 return True
         except Exception:
@@ -710,12 +629,12 @@ class YouTubeShortsUploader(BaseUploader):
         radio = page.locator(f"tp-yt-paper-radio-button[name='{name}']").first
         try:
             await radio.wait_for(state="attached", timeout=20_000)
-            await radio.click(timeout=8_000)
+            await _safe_click(page, radio, timeout=8_000)
         except Exception:
             logger.warning("Visibility radio {} was not clickable; trying the label", name)
         if not await _is_checked(radio):
             label = page.locator("ytcp-video-visibility-select").get_by_text(_VISIBILITY_RE[name]).first
-            await label.click(timeout=8_000)
+            await _safe_click(page, label, timeout=8_000)
         if not await _is_checked(radio):
             raise UploadStepError("visibility", f"{privacy} was not selected")
 
@@ -777,7 +696,7 @@ class YouTubeShortsUploader(BaseUploader):
         if not await page.evaluate(_ENABLED_JS, "#done-button"):
             await self._save_publish_debug(page)
             raise UploadStepError("publish", "Done button was not enabled")
-        await button.click(timeout=8_000)
+        await _safe_click(page, button, timeout=8_000)
         await self._accept_check_dialogs(page)
         await self._close_upload_dialogs(page)
 
@@ -807,7 +726,7 @@ class YouTubeShortsUploader(BaseUploader):
             if await share.count() and await share.is_visible():
                 close = page.locator("ytcp-video-share-dialog #close-button").locator("visible=true").first
                 if await close.count():
-                    await close.click(timeout=5_000)
+                    await _safe_click(page, close, timeout=5_000)
         except Exception:
             logger.info("Share dialog stayed open")
 
@@ -1145,18 +1064,10 @@ async def _schedule_section_ready(page, radio) -> bool:
 
 async def _click_locator(locator) -> bool:
     try:
-        await locator.scroll_into_view_if_needed(timeout=3_000)
-    except Exception:
-        pass
-    try:
-        await locator.click(timeout=5_000)
+        await _safe_click(locator.page, locator, timeout=5_000)
         return True
     except Exception:
-        try:
-            await locator.click(timeout=5_000, force=True)
-            return True
-        except Exception:
-            return False
+        return False
 
 
 async def _fill_date_field(page, field, publish_at: datetime) -> None:
@@ -1167,7 +1078,7 @@ async def _fill_date_field(page, field, publish_at: datetime) -> None:
     except Exception:
         current = ""
     text = _format_studio_date(publish_at, f"{placeholder} {current}")
-    await field.click()
+    await _safe_click(page, field)
     await field.fill(text)
     await field.press("Enter")
     await _close_datepicker_backdrop(page)
@@ -1192,7 +1103,7 @@ async def _commit_schedule_time(page, field, publish_at: datetime) -> None:
     """Type the time from the keyboard so paper-item rows cannot block the click."""
     await _close_datepicker_backdrop(page)
     try:
-        await field.click(force=True, timeout=5_000)
+        await _safe_click(page, field, timeout=5_000)
     except Exception:
         await field.focus()
     sample = await _time_format_sample(page, field)
@@ -1339,6 +1250,213 @@ async def _is_upload_main_close(button) -> bool:
         return False
 
 
+def _pointer_intercepted(exc: Exception) -> bool:
+    message = str(exc).lower()
+    return "intercepts pointer events" in message or "dialog-scrim" in message or "iron-overlay-backdrop" in message
+
+
+async def _uploads_dialog_attached(page) -> bool:
+    try:
+        return await page.locator("ytcp-uploads-dialog").count() > 0
+    except Exception:
+        return False
+
+
+async def _confirm_dialog_open(page) -> bool:
+    """The checks-still-running dialog must be confirmed, never dismissed."""
+    buttons = page.locator("#confirm-button").locator("visible=true")
+    try:
+        count = await buttons.count()
+    except Exception:
+        count = 0
+    for index in range(min(count, 3)):
+        button = buttons.nth(index)
+        try:
+            if not await button.is_visible():
+                continue
+            label = " ".join((await button.inner_text()).split())
+            if _CANCEL_RE.search(label):
+                continue
+            return True
+        except Exception:
+            continue
+    try:
+        label = page.get_by_text(_ANYWAY_RE).locator("visible=true").first
+        return bool(await label.count()) and await label.is_visible()
+    except Exception:
+        return False
+
+
+async def _dialog_scrim_intercepting(page) -> bool:
+    scrim = page.locator("ytcp-uploads-dialog .dialog-scrim")
+    try:
+        count = await scrim.count()
+    except Exception:
+        return False
+    for index in range(min(count, 4)):
+        try:
+            blocking = await scrim.nth(index).evaluate(
+                """(el) => {
+                    const style = getComputedStyle(el);
+                    if (style.display === 'none' || style.visibility === 'hidden') return false;
+                    if (style.pointerEvents === 'none') return false;
+                    const opacity = parseFloat(style.opacity || '1');
+                    if (Number.isNaN(opacity) || opacity < 0.05) return false;
+                    const rect = el.getBoundingClientRect();
+                    return rect.width > 20 && rect.height > 20;
+                }"""
+            )
+        except Exception:
+            continue
+        if blocking:
+            return True
+    return False
+
+
+async def _extra_backdrop_open(page) -> bool:
+    backdrops = page.locator("tp-yt-iron-overlay-backdrop.opened")
+    try:
+        count = await backdrops.count()
+    except Exception:
+        return False
+    visible = 0
+    for index in range(min(count, 6)):
+        try:
+            if await backdrops.nth(index).is_visible():
+                visible += 1
+        except Exception:
+            continue
+    if await _uploads_dialog_attached(page):
+        return visible > 1
+    return visible > 0
+
+
+async def _schedule_picker_open(page) -> bool:
+    picker = page.locator(
+        "ytcp-date-picker tp-yt-iron-dropdown:visible, "
+        "tp-yt-iron-dropdown:visible .calendar, "
+        "ytcp-time-of-day-picker tp-yt-iron-dropdown:visible, "
+        "#time-of-day-container tp-yt-paper-listbox:visible"
+    ).first
+    try:
+        return bool(await picker.count()) and await picker.is_visible()
+    except Exception:
+        return False
+
+
+async def _overlay_is_protected(root) -> bool:
+    try:
+        return bool(await root.evaluate(
+            """(el) => {
+                if (el.closest('ytcp-date-picker, ytcp-time-of-day-picker')) return true;
+                if (el.querySelector('#confirm-button, #done-button, #next-button, #title-textarea')) return true;
+                const text = (el.innerText || '').slice(0, 2500);
+                if (/schedule anyway|tetap jadwalkan|publish anyway|tetap publikasikan/i.test(text)) return true;
+                const upload = el.closest('ytcp-uploads-dialog');
+                if (!upload) return false;
+                const dialogs = upload.querySelectorAll('tp-yt-paper-dialog, ytcp-dialog');
+                return dialogs.length > 0 && dialogs[0] === el;
+            }"""
+        ))
+    except Exception:
+        return True
+
+
+async def _click_overlay_dismiss(page, root) -> bool:
+    buttons = root.get_by_role("button", name=_OVERLAY_DISMISS_RE)
+    try:
+        count = await buttons.count()
+    except Exception:
+        count = 0
+    if count == 0:
+        buttons = root.locator("ytcp-button, tp-yt-paper-button, button").filter(has_text=_OVERLAY_DISMISS_RE)
+        try:
+            count = await buttons.count()
+        except Exception:
+            count = 0
+    for index in range(min(count, 4)):
+        button = buttons.nth(index)
+        try:
+            if not await button.is_visible():
+                continue
+            if await _is_upload_main_close(button):
+                continue
+            await button.click(timeout=2_000)
+            await page.wait_for_timeout(250)
+            return True
+        except Exception:
+            continue
+    return False
+
+
+async def _clear_all_scrims(page) -> None:
+    """Close callouts and child popups that sit on top of the upload wizard."""
+    if await _confirm_dialog_open(page):
+        return
+    roots = page.locator(_OVERLAY_ROOTS)
+    try:
+        count = await roots.count()
+    except Exception:
+        count = 0
+    for index in range(min(count, 8)):
+        root = roots.nth(index)
+        try:
+            if not await root.is_visible():
+                continue
+        except Exception:
+            continue
+        if await _overlay_is_protected(root):
+            continue
+        if await _click_overlay_dismiss(page, root):
+            if not await _dialog_scrim_intercepting(page) and not await _extra_backdrop_open(page):
+                return
+    if await _confirm_dialog_open(page):
+        return
+    scrim = await _dialog_scrim_intercepting(page)
+    extra = await _extra_backdrop_open(page)
+    if not scrim and not extra:
+        return
+    if await _schedule_picker_open(page) and not scrim:
+        return
+    was_open = await _uploads_dialog_attached(page)
+    await page.keyboard.press("Escape")
+    await page.wait_for_timeout(250)
+    if was_open and not await _uploads_dialog_attached(page):
+        logger.warning("Escape closed the upload dialog while clearing an overlay")
+
+
+async def _neutralize_upload_scrim(page) -> None:
+    await page.evaluate(
+        """() => {
+            document.querySelectorAll('ytcp-uploads-dialog .dialog-scrim').forEach((el) => {
+                el.style.pointerEvents = 'none';
+            });
+        }"""
+    )
+
+
+async def _safe_click(page, locator, timeout: int = 8_000) -> None:
+    """Click after clearing overlays. A stuck upload scrim is ignored, then force-clicked."""
+    await _clear_all_scrims(page)
+    try:
+        await locator.scroll_into_view_if_needed(timeout=2_000)
+    except Exception:
+        pass
+    short = min(int(timeout), 4_000)
+    try:
+        await locator.click(timeout=short)
+        return
+    except Exception as exc:
+        if not _pointer_intercepted(exc):
+            raise
+        logger.info("Click was blocked by an overlay; clearing it and retrying")
+    await _clear_all_scrims(page)
+    if await _dialog_scrim_intercepting(page) and not await _confirm_dialog_open(page):
+        logger.warning("Upload dialog scrim was still intercepting clicks; ignoring it")
+        await _neutralize_upload_scrim(page)
+    await locator.click(force=True, timeout=4_000)
+
+
 async def _is_checked(radio) -> bool:
     try:
         return bool(
@@ -1353,7 +1471,11 @@ async def _is_checked(radio) -> bool:
 
 
 async def _replace_text(page, locator, text: str) -> None:
-    await locator.click()
+    await _clear_all_scrims(page)
+    try:
+        await _safe_click(page, locator)
+    except Exception:
+        await locator.evaluate("(el) => { el.focus(); }")
     modifier = "Meta" if platform.system() == "Darwin" else "Control"
     await page.keyboard.press(f"{modifier}+A")
     await page.keyboard.press("Backspace")
