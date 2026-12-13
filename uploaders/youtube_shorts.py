@@ -40,7 +40,7 @@ VISIBILITY = {
 }
 _DISMISS_RE = re.compile(r"^(Close|Dismiss|Got it|Continue|Tutup|Mengerti|Lanjutkan)$", re.I)
 _OVERLAY_DISMISS_RE = re.compile(
-    r"^(Close|Dismiss|Got it|Not now|No thanks|Skip|Cancel|Tutup|Mengerti|Nanti|Lain kali|Lewati|Batal)$",
+    r"^(Close|Dismiss|Got it|Not now|No thanks|Skip|Tutup|Mengerti|Nanti|Lain kali|Lewati)$",
     re.I,
 )
 _OVERLAY_ROOTS = (
@@ -417,12 +417,14 @@ class YouTubeShortsUploader(BaseUploader):
 
     async def _fill_metadata(self, page, metadata: dict) -> None:
         await _clear_all_scrims(page)
+        await _assert_upload_dialog_open(page, "metadata")
         title = page.locator("#title-textarea #textbox").first
-        await title.wait_for(state="visible", timeout=120_000)
+        await title.wait_for(state="visible", timeout=15_000)
         await _replace_text(page, title, metadata["title"])
+        await _assert_upload_dialog_open(page, "metadata")
         description = page.locator("#description-textarea #textbox").first
-        if await description.count():
-            await _replace_text(page, description, metadata["description"])
+        await description.wait_for(state="visible", timeout=15_000)
+        await _replace_text(page, description, metadata["description"])
         await self._set_audience(page, made_for_kids=bool(metadata["made_for_kids"]))
         await self._set_tags(page, metadata["tags"])
 
@@ -1113,14 +1115,6 @@ async def _commit_schedule_time(page, field, publish_at: datetime) -> None:
     await page.keyboard.press("Backspace")
     await page.keyboard.type(formatted, delay=30)
     await page.keyboard.press("Enter")
-    menu = page.locator(
-        "ytcp-time-of-day-picker tp-yt-paper-item, ytcp-time-of-day-picker tp-yt-iron-dropdown"
-    ).locator("visible=true").first
-    try:
-        if await menu.count() and await menu.is_visible():
-            await page.keyboard.press("Escape")
-    except Exception:
-        pass
     current = ""
     try:
         current = await field.input_value()
@@ -1262,6 +1256,11 @@ async def _uploads_dialog_attached(page) -> bool:
         return False
 
 
+async def _assert_upload_dialog_open(page, step: str) -> None:
+    if not await _uploads_dialog_attached(page):
+        raise UploadStepError(step, "YouTube Studio upload dialog closed unexpectedly")
+
+
 async def _confirm_dialog_open(page) -> bool:
     """The checks-still-running dialog must be confirmed, never dismissed."""
     buttons = page.locator("#confirm-button").locator("visible=true")
@@ -1313,35 +1312,17 @@ async def _dialog_scrim_intercepting(page) -> bool:
     return False
 
 
-async def _extra_backdrop_open(page) -> bool:
-    backdrops = page.locator("tp-yt-iron-overlay-backdrop.opened")
-    try:
-        count = await backdrops.count()
-    except Exception:
-        return False
-    visible = 0
-    for index in range(min(count, 6)):
+async def _confirmation_modal_open(page) -> bool:
+    if await _confirm_dialog_open(page):
+        return True
+    for selector in ("ytcp-confirmation-dialog", "ytcp-uploads-still-processing-dialog"):
+        node = page.locator(selector).first
         try:
-            if await backdrops.nth(index).is_visible():
-                visible += 1
+            if await node.count() and await node.is_visible():
+                return True
         except Exception:
             continue
-    if await _uploads_dialog_attached(page):
-        return visible > 1
-    return visible > 0
-
-
-async def _schedule_picker_open(page) -> bool:
-    picker = page.locator(
-        "ytcp-date-picker tp-yt-iron-dropdown:visible, "
-        "tp-yt-iron-dropdown:visible .calendar, "
-        "ytcp-time-of-day-picker tp-yt-iron-dropdown:visible, "
-        "#time-of-day-container tp-yt-paper-listbox:visible"
-    ).first
-    try:
-        return bool(await picker.count()) and await picker.is_visible()
-    except Exception:
-        return False
+    return False
 
 
 async def _overlay_is_protected(root) -> bool:
@@ -1379,7 +1360,7 @@ async def _click_overlay_dismiss(page, root) -> bool:
         try:
             if not await button.is_visible():
                 continue
-            if await _is_upload_main_close(button):
+            if await _is_upload_chrome_button(button):
                 continue
             await button.click(timeout=2_000)
             await page.wait_for_timeout(250)
@@ -1389,9 +1370,30 @@ async def _click_overlay_dismiss(page, root) -> bool:
     return False
 
 
+async def _is_upload_chrome_button(button) -> bool:
+    """Skip the upload wizard's own close, header, footer, and confirmation actions."""
+    if await _is_upload_main_close(button):
+        return True
+    try:
+        return bool(await button.evaluate(
+            """(el) => {
+                if (el.closest('#done-button, #next-button, #confirm-button, #header, .footer')) return true;
+                if (el.closest('ytcp-confirmation-dialog, ytcp-uploads-still-processing-dialog')) return true;
+                const upload = el.closest('ytcp-uploads-dialog');
+                if (!upload) return false;
+                const child = el.closest(
+                    'ytcp-feature-discovery, ytcp-uploads-reuse-details-selection-dialog, tp-yt-paper-tooltip, ytcp-tooltip'
+                );
+                return !child;
+            }"""
+        ))
+    except Exception:
+        return True
+
+
 async def _clear_all_scrims(page) -> None:
-    """Close callouts and child popups that sit on top of the upload wizard."""
-    if await _confirm_dialog_open(page):
+    """Dismiss child callouts. Never press Escape while the upload dialog is open."""
+    if await _confirmation_modal_open(page):
         return
     roots = page.locator(_OVERLAY_ROOTS)
     try:
@@ -1407,22 +1409,12 @@ async def _clear_all_scrims(page) -> None:
             continue
         if await _overlay_is_protected(root):
             continue
-        if await _click_overlay_dismiss(page, root):
-            if not await _dialog_scrim_intercepting(page) and not await _extra_backdrop_open(page):
-                return
-    if await _confirm_dialog_open(page):
+        await _click_overlay_dismiss(page, root)
+    if await _confirmation_modal_open(page):
         return
-    scrim = await _dialog_scrim_intercepting(page)
-    extra = await _extra_backdrop_open(page)
-    if not scrim and not extra:
-        return
-    if await _schedule_picker_open(page) and not scrim:
-        return
-    was_open = await _uploads_dialog_attached(page)
-    await page.keyboard.press("Escape")
-    await page.wait_for_timeout(250)
-    if was_open and not await _uploads_dialog_attached(page):
-        logger.warning("Escape closed the upload dialog while clearing an overlay")
+    if await _dialog_scrim_intercepting(page):
+        logger.info("Neutralized upload dialog scrim so the editor stays clickable")
+        await _neutralize_upload_scrim(page)
 
 
 async def _neutralize_upload_scrim(page) -> None:
@@ -1471,11 +1463,16 @@ async def _is_checked(radio) -> bool:
 
 
 async def _replace_text(page, locator, text: str) -> None:
+    await _assert_upload_dialog_open(page, "metadata")
     await _clear_all_scrims(page)
+    await _assert_upload_dialog_open(page, "metadata")
     try:
-        await _safe_click(page, locator)
+        await locator.evaluate(
+            "(el) => { el.scrollIntoView({block: 'center'}); el.focus(); }",
+            timeout=10_000,
+        )
     except Exception:
-        await locator.evaluate("(el) => { el.focus(); }")
+        await _safe_click(page, locator, timeout=10_000)
     modifier = "Meta" if platform.system() == "Darwin" else "Control"
     await page.keyboard.press(f"{modifier}+A")
     await page.keyboard.press("Backspace")
