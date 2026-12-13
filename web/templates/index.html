@@ -438,7 +438,7 @@
         <header class="flex items-start justify-between gap-3 border-b border-white/10 px-5 py-4">
           <div>
             <h2 class="text-lg font-semibold">Upload Gagal (Failed)</h2>
-            <p class="mt-1 text-xs text-zinc-400">Coba lagi mengembalikan video ke antrian. Upload Now tetap bisa langsung.</p>
+            <p class="mt-1 text-xs text-zinc-400">Coba lagi mengunggah sekarang. Slot yang masih jauh tetap dijadwalkan.</p>
           </div>
           <div class="flex items-center gap-2">
             <span class="rounded-full bg-rose-500/20 px-2.5 py-1 text-xs font-semibold text-rose-100" x-text="failedItems.length"></span>
@@ -696,7 +696,7 @@
           }
         },
         async uploadNow(video) { await this.act('/api/videos/' + video.id + '/upload', video.id); },
-        async retry(video) { await this.act('/api/videos/' + video.id + '/retry', video.id); },
+        async retry(video) { await this.retryFailed(video); },
         openFailed() {
           this.failedOpen = true;
           this.refreshFailed();
@@ -714,8 +714,22 @@
           }
         },
         async retryFailed(video) {
-          await this.act('/api/videos/' + video.id + '/retry', video.id);
-          if (this.failedOpen) await this.refreshFailed();
+          this.busyId = video.id;
+          this.error = '';
+          try {
+            const res = await fetch('/api/videos/' + video.id + '/retry', { method: 'POST' });
+            if (!res.ok) throw new Error(await readError(res));
+            const body = await res.json();
+            this.notice = body.message || 'Updated.';
+            await this.refreshSummary();
+            await this.refreshQueue();
+            await this.refreshArchive();
+            if (this.failedOpen) await this.refreshFailed();
+          } catch (err) {
+            this.error = err.message || 'Coba lagi gagal';
+          } finally {
+            this.busyId = null;
+          }
         },
         async removeFailed(video) {
           await this.remove(video);
@@ -729,7 +743,8 @@
             const res = await fetch('/api/videos/retry-all-failed', { method: 'POST' });
             if (!res.ok) throw new Error(await readError(res));
             const body = await res.json();
-            this.notice = (body.requeued || 0) + ' video dikembalikan ke antrian.';
+            const lines = body.messages || [];
+            this.notice = lines.length ? lines.join(' · ') : ((body.requeued || 0) + ' video dicoba lagi.');
             await this.refreshSummary();
             await this.refreshQueue();
             await this.refreshFailed();

@@ -437,20 +437,33 @@ def create_app() -> FastAPI:
 
     @app.post("/api/videos/retry-all-failed")
     async def retry_all_failed(request: Request) -> dict:
-        db: Database = request.app.state.db
-        ids = db.list_ids_by_status("failed")
-        requeued = db.requeue_failed(ids)
-        request.app.state.scheduler.notify_queue()
-        return {"ok": True, "requeued": requeued}
+        ids = request.app.state.db.list_ids_by_status("failed")
+        messages: list[str] = []
+        requeued = 0
+        for video_id in ids:
+            try:
+                result = request.app.state.scheduler.retry_failed(video_id)
+            except VideoNotFound:
+                continue
+            except VideoBusy as exc:
+                messages.append(str(exc))
+                continue
+            requeued += 1
+            messages.append(result["message"])
+        return {"ok": True, "requeued": requeued, "messages": messages}
 
     @app.post("/api/videos/{video_id}/retry")
     async def retry(video_id: int, request: Request) -> JSONResponse:
-        _require_status(request.app.state.db, video_id, {"failed"})
-        requeued = request.app.state.db.requeue_failed([video_id])
-        if requeued != 1:
-            raise HTTPException(409, "Video is not failed")
-        request.app.state.scheduler.notify_queue()
-        return JSONResponse({"ok": True, "id": video_id, "status": "queued"}, status_code=202)
+        try:
+            result = request.app.state.scheduler.retry_failed(video_id)
+        except VideoNotFound as exc:
+            raise HTTPException(404, "Video not found") from exc
+        except VideoBusy as exc:
+            raise HTTPException(409, str(exc)) from exc
+        return JSONResponse(
+            {"ok": True, "id": video_id, "status": "uploading", "message": result["message"]},
+            status_code=202,
+        )
 
     @app.post("/api/videos/{video_id}/archive")
     async def archive_now(video_id: int, request: Request) -> JSONResponse:

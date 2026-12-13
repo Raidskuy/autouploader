@@ -1385,25 +1385,17 @@ def _limit_tags(tags: list[str]) -> list[str]:
 
 
 def _schedule_ahead(publish_at: datetime) -> datetime:
-    """Keep the Studio timestamp ahead of a slow upload so YouTube does not reject it."""
+    """If processing ate the slot, move it ten minutes ahead. A missing time publishes now."""
     now = datetime.now(publish_at.tzinfo)
-    if publish_at >= now + timedelta(minutes=8):
+    if publish_at >= now + timedelta(minutes=5):
         return publish_at
-    bumped = _ceil_five_minutes(now + timedelta(minutes=10))
+    bumped = now + timedelta(minutes=10)
+    if bumped.second or bumped.microsecond:
+        bumped = bumped.replace(second=0, microsecond=0) + timedelta(minutes=1)
+    else:
+        bumped = bumped.replace(microsecond=0)
     logger.info("Moved publish time from {} to {}", publish_at.isoformat(timespec="minutes"), bumped.isoformat(timespec="minutes"))
     return bumped
-
-
-def _ceil_five_minutes(moment: datetime) -> datetime:
-    trimmed = moment.replace(second=0, microsecond=0)
-    leftover = bool(moment.second or moment.microsecond)
-    extra = trimmed.minute % 5
-    if extra == 0 and not leftover:
-        return trimmed
-    add = (5 - extra) % 5
-    if add == 0:
-        add = 5
-    return trimmed + timedelta(minutes=add)
 
 
 def _visibility_verdict(text: str) -> str:

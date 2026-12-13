@@ -50,6 +50,7 @@ CREATE TABLE IF NOT EXISTS videos (
     uploaded_at DATETIME,
     archived_at DATETIME,
     publish_at DATETIME,
+    slot_claim TEXT,
     source_job_id TEXT,
     source_title TEXT,
     source_url TEXT,
@@ -115,6 +116,7 @@ _EXTRA_VIDEO_COLUMNS = (
     ("source_title", "TEXT"),
     ("source_url", "TEXT"),
     ("updated_at", "DATETIME"),
+    ("slot_claim", "TEXT"),
 )
 _COMMITTED_STATUSES = ("uploading", "uploaded_pending_archive", "archived")
 _JAKARTA = ZoneInfo("Asia/Jakarta")
@@ -530,6 +532,33 @@ class Database:
             self.conn.commit()
         return total
 
+    def prepare_retry(
+        self,
+        video_id: int,
+        *,
+        publish_at: str | None,
+        privacy: str,
+        slot_claim: str | None,
+    ) -> bool:
+        """Return a failed video to the queue with the retry schedule decision applied."""
+        with self._lock:
+            cur = self.conn.execute(
+                """
+                UPDATE videos
+                SET status='queued',
+                    error_message=NULL,
+                    retry_count=0,
+                    updated_at=?,
+                    publish_at=?,
+                    privacy=?,
+                    slot_claim=?
+                WHERE id=? AND status='failed'
+                """,
+                (_stamp(), publish_at, privacy, slot_claim, video_id),
+            )
+            self.conn.commit()
+            return cur.rowcount == 1
+
     def mark_uploaded(self, video_id: int, platform_video_url: str | None, uploaded_at: str) -> bool:
         with self._lock:
             cur = self.conn.execute(
@@ -584,12 +613,13 @@ class Database:
             row = self.conn.execute(
                 """
                 SELECT * FROM videos
-                WHERE channel_id=? AND publish_at=?
+                WHERE channel_id=?
+                  AND (publish_at=? OR slot_claim=?)
                   AND status IN ('uploading', 'uploaded_pending_archive', 'archived', 'blocked')
                 ORDER BY id DESC
                 LIMIT 1
                 """,
-                (channel_id, publish_at),
+                (channel_id, publish_at, publish_at),
             ).fetchone()
             return dict(row) if row else None
 

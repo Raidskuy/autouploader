@@ -19,6 +19,38 @@ from uploaders.base import ContentBlockedError, SessionExpiredError, UploadStepE
 from uploaders.youtube_shorts import YouTubeShortsUploader
 
 
+def _parse_jakarta(value: str | None) -> datetime | None:
+    if not value:
+        return None
+    try:
+        parsed = datetime.fromisoformat(value)
+    except ValueError:
+        return None
+    zone = ZoneInfo("Asia/Jakarta")
+    if parsed.tzinfo is None:
+        return parsed.replace(tzinfo=zone)
+    return parsed.astimezone(zone)
+
+
+def _retry_decision(raw_publish_at: str | None, privacy: str) -> dict:
+    moment = _parse_jakarta(raw_publish_at)
+    now = datetime.now(ZoneInfo("Asia/Jakarta"))
+    if moment is not None and moment >= now + timedelta(minutes=10):
+        return {
+            "publish_at": moment.isoformat(timespec="seconds"),
+            "privacy": privacy or "public",
+            "slot_claim": None,
+            "message": f"Dijadwalkan ulang untuk tayang pukul {moment.strftime('%H:%M')}",
+        }
+    claim = moment.isoformat(timespec="seconds") if moment is not None else None
+    return {
+        "publish_at": None,
+        "privacy": "public",
+        "slot_claim": claim,
+        "message": "Jam jadwal sudah lewat — langsung dipublikasikan sekarang",
+    }
+
+
 def day_bounds(moment: datetime) -> tuple[str, str]:
     start = moment.replace(hour=0, minute=0, second=0, microsecond=0)
     end = start + timedelta(days=1)
@@ -198,6 +230,38 @@ class UploaderScheduler:
         if channel.platform != "youtube_shorts":
             raise VideoBusy(f"No uploader is configured for platform {channel.platform}")
         self.db.set_publish_at(video_id, None)
+        return self._begin_upload(video_id)
+
+    def retry_failed(self, video_id: int) -> dict:
+        """Upload a failed video now, keeping a future slot or publishing if that slot is gone."""
+        video = self.db.get_video(video_id)
+        if video is None:
+            raise VideoNotFound(str(video_id))
+        if video["status"] != "failed":
+            raise VideoBusy("This video is not waiting to be retried")
+        decision = _retry_decision(video.get("publish_at"), video.get("privacy") or "public")
+        if not self.db.prepare_retry(
+            video_id,
+            publish_at=decision["publish_at"],
+            privacy=decision["privacy"],
+            slot_claim=decision["slot_claim"],
+        ):
+            raise VideoBusy("This video is not waiting to be retried")
+        self._begin_upload(video_id)
+        logger.info("Retry for {} — {}", video["filename"], decision["message"])
+        return {"id": video_id, "ok": True, "message": decision["message"], "status": "uploading"}
+
+    def _begin_upload(self, video_id: int) -> None:
+        video = self.db.get_video(video_id)
+        if video is None:
+            raise VideoNotFound(str(video_id))
+        if video["status"] not in {"queued", "failed"}:
+            raise VideoBusy("This video is not waiting to be uploaded")
+        channel = self.settings.channel_by_id(video["channel_id"])
+        if channel is None:
+            raise VideoBusy("This channel is not configured in channels.json")
+        if channel.platform != "youtube_shorts":
+            raise VideoBusy(f"No uploader is configured for platform {channel.platform}")
         if not self.db.mark_uploading(video_id):
             raise VideoBusy("This video is already being uploaded")
         self.blocked_channels.discard(video["channel_id"])
