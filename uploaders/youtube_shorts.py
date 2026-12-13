@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import gc
 import json
+import os
 import platform
 import re
 import time
@@ -155,6 +156,7 @@ class YouTubeShortsUploader(BaseUploader):
                 await self._screenshot(page, channel.id, step)
                 raise UploadStepError(step, str(exc)) from exc
             finally:
+                await persist_storage_state(context, page, profile_dir)
                 await context.close()
                 gc.collect()
 
@@ -771,6 +773,76 @@ class YouTubeShortsUploader(BaseUploader):
         )
 
 
+async def persist_storage_state(context, page, profile_dir: Path) -> bool:
+    """Write rotated Google cookies back to storage_state.json when Studio is still signed in."""
+    if not _session_authenticated(page):
+        logger.info("Left storage_state.json unchanged because the Google session is signed out")
+        return False
+    state_path = profile_dir / "storage_state.json"
+    tmp = profile_dir / "storage_state.json.tmp"
+    try:
+        await context.storage_state(path=str(tmp))
+        _preserve_studio_url(state_path, tmp)
+        os.replace(tmp, state_path)
+    except Exception:
+        logger.exception("Could not save storage_state.json for {}", profile_dir.name)
+        tmp.unlink(missing_ok=True)
+        return False
+    logger.info("Saved rotated session cookies to {}", state_path)
+    return True
+
+
+def _session_authenticated(page) -> bool:
+    try:
+        url = page.url or ""
+    except Exception:
+        return False
+    host = urlparse(url).netloc.lower()
+    if not host or host.endswith("accounts.google.com") or "servicelogin" in url.lower():
+        return False
+    return host.endswith("youtube.com") or host.endswith("google.com")
+
+
+def _preserve_studio_url(previous: Path, fresh: Path) -> None:
+    studio = ""
+    if previous.is_file():
+        try:
+            old = json.loads(previous.read_text(encoding="utf-8"))
+            if isinstance(old, dict):
+                studio = str(old.get("studio_url") or "")
+        except (OSError, json.JSONDecodeError):
+            studio = ""
+    if not channel_base_url(studio):
+        return
+    try:
+        state = json.loads(fresh.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return
+    if isinstance(state, dict) and not state.get("studio_url"):
+        state["studio_url"] = channel_base_url(studio)
+        fresh.write_text(json.dumps(state), encoding="utf-8")
+
+
+async def seed_context_from_storage(context, state_path: Path) -> int:
+    """Copy a saved Google session into a browser context."""
+    try:
+        state = json.loads(state_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        logger.warning("Could not read {}: {}", state_path, exc)
+        return 0
+    if not isinstance(state, dict):
+        return 0
+    cookies = [_playwright_cookie(item) for item in state.get("cookies") or [] if isinstance(item, dict)]
+    cookies = [item for item in cookies if item]
+    if cookies:
+        await context.add_cookies(cookies)
+    origins = [item for item in state.get("origins") or [] if isinstance(item, dict)]
+    script = _local_storage_script(origins)
+    if script:
+        await context.add_init_script(script)
+    return len(cookies)
+
+
 async def _apply_portable_session(context, profile_dir: Path) -> None:
     """Load cookies exported on Windows. Linux cannot decrypt Chrome's DPAPI cookie DB."""
     if platform.system() != "Linux":
@@ -780,24 +852,12 @@ async def _apply_portable_session(context, profile_dir: Path) -> None:
         logger.warning("No storage_state.json in {}. A Windows Chrome profile will look signed out.", profile_dir)
         return
     try:
-        state = json.loads(state_path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError) as exc:
-        logger.warning("Could not read {}: {}", state_path, exc)
+        count = await seed_context_from_storage(context, state_path)
+    except Exception as exc:
+        logger.warning("Could not inject cookies from {}: {}", state_path.name, exc)
         return
-    if not isinstance(state, dict):
-        return
-    cookies = [_playwright_cookie(item) for item in state.get("cookies") or [] if isinstance(item, dict)]
-    cookies = [item for item in cookies if item]
-    if cookies:
-        try:
-            await context.add_cookies(cookies)
-            logger.info("Injected {} decrypted cookies from {}", len(cookies), state_path.name)
-        except Exception as exc:
-            logger.warning("Could not inject cookies from {}: {}", state_path.name, exc)
-    origins = [item for item in state.get("origins") or [] if isinstance(item, dict)]
-    script = _local_storage_script(origins)
-    if script:
-        await context.add_init_script(script)
+    if count:
+        logger.info("Injected {} decrypted cookies from {}", count, state_path.name)
 
 
 def _playwright_cookie(raw: dict) -> dict | None:

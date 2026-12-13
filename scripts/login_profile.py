@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
 """Open a visible browser, log in to YouTube Studio, and save the channel profile.
 
-Example:
+Examples:
     python scripts/login_profile.py --channel ichikiwier_id
+    python scripts/login_profile.py --all
 """
 
 from __future__ import annotations
@@ -25,12 +26,17 @@ from uploaders.base import (
     persistent_context_options,
     profile_is_ready,
 )
-from uploaders.youtube_shorts import channel_base_url, save_channel_studio_url
+from uploaders.youtube_shorts import (
+    channel_base_url,
+    persist_storage_state,
+    save_channel_studio_url,
+    seed_context_from_storage,
+)
 
 PI_PROFILES = "raidskuy-pi@100.108.2.49:/home/raidskuy-pi/pi-auto-uploader/profiles/"
 
 
-async def _login(channel_id: str) -> None:
+async def _login(channel_id: str, seed_state: Path | None = None) -> None:
     settings = get_settings()
     setup_logging(settings)
     settings.ensure_dirs()
@@ -54,6 +60,16 @@ async def _login(channel_id: str) -> None:
     async with async_playwright() as playwright:
         context = await _launch_login_context(playwright, settings, profile)
         await context.add_init_script(WEBDRIVER_INIT_SCRIPT)
+        if seed_state is not None and seed_state.is_file() and seed_state.resolve().parent != profile.resolve():
+            try:
+                seeded = await seed_context_from_storage(context, seed_state)
+            except Exception as exc:
+                print(f"Could not seed cookies from {seed_state.parent.name}: {exc}")
+            else:
+                print(
+                    f"Seeded {seeded} Google cookies from {seed_state.parent.name}. "
+                    "Switch to this Brand Channel, then press Enter."
+                )
         page = context.pages[0] if context.pages else await context.new_page()
         await page.goto("https://studio.youtube.com/", wait_until="domcontentloaded")
         studio_url = await _wait_for_brand_channel(page)
@@ -62,16 +78,10 @@ async def _login(channel_id: str) -> None:
             json.dumps({"studio_url": studio_url}, indent=2) + "\n",
             encoding="utf-8",
         )
-        state_path = profile / "storage_state.json"
-        export_error = None
-        try:
-            await context.storage_state(path=str(state_path))
-        except Exception as exc:
-            export_error = exc
-        finally:
-            await context.close()
-        if export_error is not None or not state_path.is_file():
-            raise SystemExit(f"Could not export storage_state.json: {export_error or 'file missing'}")
+        saved_state = await persist_storage_state(context, page, profile)
+        await context.close()
+        if not saved_state or not (profile / "storage_state.json").is_file():
+            raise SystemExit("Could not export storage_state.json. Stay on the signed-in Studio page and try again.")
         saved = save_channel_studio_url(profile, studio_url)
         if not saved:
             raise SystemExit(f"Studio URL has no Brand Channel id: {studio_url}")
@@ -136,13 +146,80 @@ async def _launch_login_context(playwright, settings, profile):
     return await playwright.chromium.launch_persistent_context(**options)
 
 
+def _channel_ids(settings) -> list[str]:
+    try:
+        ids = [channel.id for channel in settings.load_channels()]
+    except Exception:
+        ids = []
+    if ids:
+        return ids
+    root = settings.profiles_dir
+    if not root.is_dir():
+        return []
+    return sorted(
+        path.name
+        for path in root.iterdir()
+        if path.is_dir() and not path.name.startswith(".") and CHANNEL_ID_RE.fullmatch(path.name)
+    )
+
+
+def _seed_path(settings, channel_id: str) -> Path | None:
+    if not channel_id:
+        return None
+    if not CHANNEL_ID_RE.fullmatch(channel_id):
+        raise SystemExit("Seed channel id must use letters, numbers, underscore, or hyphen.")
+    path = settings.profiles_dir / channel_id / "storage_state.json"
+    if not path.is_file():
+        raise SystemExit(f"No storage_state.json in profiles/{channel_id}. Log that channel in first.")
+    return path
+
+
+def _first_seed(settings, channel_ids: list[str]) -> Path | None:
+    for channel_id in channel_ids:
+        path = settings.profiles_dir / channel_id / "storage_state.json"
+        if path.is_file():
+            return path
+    return None
+
+
+async def _login_all(seed_from: str) -> None:
+    settings = get_settings()
+    setup_logging(settings)
+    channel_ids = _channel_ids(settings)
+    if not channel_ids:
+        raise SystemExit("No channels in channels.json or profiles/.")
+    seed = _seed_path(settings, seed_from) if seed_from else _first_seed(settings, channel_ids)
+    print(f"Logging in {len(channel_ids)} channels, one at a time.")
+    if seed is not None:
+        print(f"Later channels reuse the Google sign-in from {seed.parent.name}.")
+    for index, channel_id in enumerate(channel_ids, start=1):
+        print(f"\n[{index}/{len(channel_ids)}] {channel_id}")
+        await _login(channel_id, seed)
+        fresh = settings.profiles_dir / channel_id / "storage_state.json"
+        if fresh.is_file():
+            seed = fresh
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description="Save a YouTube Studio browser profile for one channel.")
-    parser.add_argument("--channel", required=True, help="Channel id, for example ichikiwir_id")
+    parser.add_argument("--channel", help="Channel id, for example ichikiwier_id")
+    parser.add_argument("--all", action="store_true", help="Log in every channel from channels.json, one after another")
+    parser.add_argument(
+        "--seed-from",
+        default="",
+        help="Channel id whose storage_state.json signs the next profile in",
+    )
     args = parser.parse_args()
-    if not CHANNEL_ID_RE.fullmatch(args.channel):
-        raise SystemExit("Channel id must use letters, numbers, underscore, or hyphen.")
-    asyncio.run(_login(args.channel))
+    if args.all == bool(args.channel):
+        raise SystemExit("Pass either --channel CHANNEL or --all.")
+    if args.channel:
+        if not CHANNEL_ID_RE.fullmatch(args.channel):
+            raise SystemExit("Channel id must use letters, numbers, underscore, or hyphen.")
+        settings = get_settings()
+        seed = _seed_path(settings, args.seed_from) if args.seed_from else None
+        asyncio.run(_login(args.channel, seed))
+        return
+    asyncio.run(_login_all(args.seed_from))
 
 
 if __name__ == "__main__":
