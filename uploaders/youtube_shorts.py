@@ -9,7 +9,7 @@ import os
 import platform
 import re
 import time
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
 from urllib.parse import urlparse
 
@@ -470,6 +470,7 @@ class YouTubeShortsUploader(BaseUploader):
             return False
 
     async def _apply_schedule(self, page, publish_at: datetime) -> None:
+        publish_at = _schedule_ahead(publish_at)
         await self._expand_schedule(page)
         await self._pick_schedule_date(page, publish_at)
         await self._pick_schedule_time(page, publish_at)
@@ -741,33 +742,74 @@ class YouTubeShortsUploader(BaseUploader):
         return _youtube_id(page.url)
 
     async def _verify_not_draft(self, page, profile_dir: Path, title: str, video_id: str) -> str:
-        """Success only when the Studio row is Scheduled or Public, never merely because a dialog closed."""
+        """Read this video's own visibility. A missing Shorts row is not a Draft."""
+        if video_id:
+            verdict = await self._visibility_on_edit_page(page, video_id)
+            if verdict == "live":
+                return f"https://youtube.com/shorts/{video_id}"
+            if verdict == "draft":
+                await self._save_draft_debug(page, video_id)
+                raise UploadStepError("publish", _DRAFT_FAIL)
+        return await self._visibility_on_shorts_tab(page, profile_dir, title, video_id)
+
+    async def _visibility_on_edit_page(self, page, video_id: str) -> str:
+        url = f"https://studio.youtube.com/video/{video_id}/edit"
+        try:
+            await page.goto(url, wait_until="domcontentloaded", timeout=45_000)
+        except Exception:
+            logger.info("Could not open the video edit page for {}", video_id)
+            return ""
+        deadline = time.monotonic() + 20
+        while time.monotonic() < deadline:
+            text = await page.evaluate(_EDIT_VISIBILITY_JS)
+            verdict = _visibility_verdict(text if isinstance(text, str) else "")
+            if verdict:
+                logger.info("Studio visibility for {} is {}", video_id, text)
+                return verdict
+            await asyncio.sleep(1)
+        logger.info("Video edit page did not show a visibility summary for {}", video_id)
+        return ""
+
+    async def _visibility_on_shorts_tab(self, page, profile_dir: Path, title: str, video_id: str) -> str:
         base = _read_channel_base(profile_dir)
         if not base:
             await self._save_draft_debug(page, video_id)
-            raise UploadStepError("publish", _DRAFT_FAIL)
-        for path in ("/videos/short", "/videos/upload"):
-            try:
-                await page.goto(f"{base}{path}", wait_until="domcontentloaded", timeout=45_000)
-            except Exception:
-                logger.info("Could not open Studio list {}", path)
-                continue
-            deadline = time.monotonic() + 15
-            while time.monotonic() < deadline:
-                info = await page.evaluate(_ROW_VISIBILITY_JS, {"videoId": video_id, "title": title})
-                if isinstance(info, dict) and (info.get("visibility") or ""):
-                    visibility = str(info.get("visibility") or "")
-                    if _DRAFT_WORD.search(visibility):
-                        await self._save_draft_debug(page, video_id)
-                        raise UploadStepError("publish", _DRAFT_FAIL)
-                    if _LIVE_VISIBILITY.search(visibility):
-                        found = _youtube_id(str(info.get("href") or "")) or video_id
-                        if found:
-                            return f"https://youtu.be/{found}"
-                        return f"{base}{path}"
-                await asyncio.sleep(1)
+            raise UploadStepError("publish", _VISIBILITY_TIMEOUT)
+        try:
+            await page.goto(f"{base}/videos/short", wait_until="domcontentloaded", timeout=45_000)
+            await page.locator("ytcp-app, ytcp-video-section-content").first.wait_for(state="attached", timeout=20_000)
+        except Exception:
+            logger.info("Shorts list did not attach")
+        await self._open_shorts_tab(page)
+        deadline = time.monotonic() + 25
+        while time.monotonic() < deadline:
+            info = await page.evaluate(_ROW_VISIBILITY_JS, {"videoId": video_id, "title": title})
+            if isinstance(info, dict) and (info.get("visibility") or ""):
+                visibility = str(info.get("visibility") or "")
+                verdict = _visibility_verdict(visibility)
+                if verdict == "draft":
+                    await self._save_draft_debug(page, video_id)
+                    raise UploadStepError("publish", _DRAFT_FAIL)
+                if verdict == "live":
+                    found = _youtube_id(str(info.get("href") or "")) or video_id
+                    if found:
+                        return f"https://youtube.com/shorts/{found}"
+                    return f"{base}/videos/short"
+            await asyncio.sleep(1)
         await self._save_draft_debug(page, video_id)
-        raise UploadStepError("publish", _DRAFT_FAIL)
+        raise UploadStepError("publish", _VISIBILITY_TIMEOUT)
+
+    async def _open_shorts_tab(self, page) -> None:
+        tab = page.locator("tp-yt-paper-tab:has-text('Shorts'), #shorts-tab").first
+        try:
+            if not await tab.count():
+                return
+            selected = await tab.get_attribute("aria-selected")
+            if selected == "true":
+                return
+            await tab.click(timeout=5_000)
+        except Exception:
+            logger.info("Shorts tab was not clicked")
 
     async def _save_draft_debug(self, page, video_id: str) -> None:
         safe = re.sub(r"[^A-Za-z0-9_-]+", "_", video_id or "unknown")
@@ -1309,6 +1351,7 @@ _DRAFT_FAIL = (
     "Upload landed in Draft instead of Scheduled/Public. "
     "A Draft was left in YouTube Studio. The local file was kept so you can retry."
 )
+_VISIBILITY_TIMEOUT = "Could not confirm video visibility in YouTube Studio Shorts list within timeout"
 _ANYWAY_RE = re.compile(
     r"Publish anyway|Schedule anyway|Tetap publikasikan|Tetap jadwalkan",
     re.I,
@@ -1341,9 +1384,75 @@ def _limit_tags(tags: list[str]) -> list[str]:
     return cleaned
 
 
+def _schedule_ahead(publish_at: datetime) -> datetime:
+    """Keep the Studio timestamp ahead of a slow upload so YouTube does not reject it."""
+    now = datetime.now(publish_at.tzinfo)
+    if publish_at >= now + timedelta(minutes=8):
+        return publish_at
+    bumped = _ceil_five_minutes(now + timedelta(minutes=10))
+    logger.info("Moved publish time from {} to {}", publish_at.isoformat(timespec="minutes"), bumped.isoformat(timespec="minutes"))
+    return bumped
+
+
+def _ceil_five_minutes(moment: datetime) -> datetime:
+    trimmed = moment.replace(second=0, microsecond=0)
+    leftover = bool(moment.second or moment.microsecond)
+    extra = trimmed.minute % 5
+    if extra == 0 and not leftover:
+        return trimmed
+    add = (5 - extra) % 5
+    if add == 0:
+        add = 5
+    return trimmed + timedelta(minutes=add)
+
+
+def _visibility_verdict(text: str) -> str:
+    if not text or not str(text).strip():
+        return ""
+    if _DRAFT_WORD.search(text):
+        return "draft"
+    if _LIVE_VISIBILITY.search(text):
+        return "live"
+    return ""
+
+
 def _youtube_id(value: str) -> str:
     match = _YOUTUBE_ID_RE.search(value or "")
     return match.group(1) if match else ""
+
+
+_EDIT_VISIBILITY_JS = r"""() => {
+    const norm = (value) => (value || '').replace(/\s+/g, ' ').trim();
+    const deepText = (node) => {
+        const chunks = [];
+        const visit = (current) => {
+            if (!current) return;
+            if (current.shadowRoot) visit(current.shadowRoot);
+            for (const child of current.childNodes || []) {
+                if (child.nodeType === 3) chunks.push(child.textContent || '');
+                else visit(child);
+            }
+        };
+        visit(node);
+        return norm(chunks.join(' '));
+    };
+    const deepQuery = (node, selector) => {
+        if (!node || !node.querySelector) return null;
+        const found = node.querySelector(selector);
+        if (found) return found;
+        for (const el of node.querySelectorAll('*')) {
+            if (el.shadowRoot) {
+                const inner = deepQuery(el.shadowRoot, selector);
+                if (inner) return inner;
+            }
+        }
+        return null;
+    };
+    const summary = deepQuery(document, '#visibility-text')
+        || deepQuery(document, '#visibility-container')
+        || deepQuery(document, 'ytcp-video-metadata-visibility');
+    return summary ? deepText(summary) : '';
+}"""
 
 
 _ROW_VISIBILITY_JS = r"""({ videoId, title }) => {
