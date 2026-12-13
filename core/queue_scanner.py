@@ -173,10 +173,21 @@ def coerce_metadata(raw: dict[str, Any] | None, *, filename: str, channel: Chann
         "tags": clean_tags[:30],
         "privacy": privacy,
         "made_for_kids": bool(source.get("made_for_kids", False)),
-        "source_job_id": str(source.get("source_job_id") or "").strip()[:80],
-        "source_title": str(source.get("source_title") or "").strip()[:300],
-        "source_url": str(source.get("source_url") or "").strip()[:500],
+        "source_job_id": _meta_text(source, "source_job_id", "job_id", limit=200),
+        "source_title": _meta_text(source, "source_title", "parent_title", limit=300),
+        "source_url": _meta_text(source, "source_url", "youtube_url", limit=500),
     }
+
+
+def _meta_text(source: dict[str, Any], *keys: str, limit: int) -> str:
+    for key in keys:
+        value = source.get(key)
+        if value is None:
+            continue
+        text = str(value).strip()
+        if text:
+            return text[:limit]
+    return ""
 
 
 def fallback_metadata(filename: str, channel: ChannelConfig) -> dict[str, Any]:
@@ -335,8 +346,11 @@ class QueueScanner:
                 "privacy": privacy,
                 "made_for_kids": False,
                 "source_job_id": source_job_id,
+                "job_id": source_job_id,
                 "source_title": source_title,
+                "parent_title": source_title,
                 "source_url": source_url,
+                "youtube_url": source_url,
             },
             filename=filename,
             channel=channel,
@@ -357,6 +371,9 @@ class QueueScanner:
                 tags=metadata["tags"],
                 privacy=metadata["privacy"],
                 created_at=self.settings.now().isoformat(timespec="seconds"),
+                source_job_id=metadata["source_job_id"],
+                source_title=metadata["source_title"],
+                source_url=metadata["source_url"],
             )
         except DuplicateVideo as exc:
             final_path.unlink(missing_ok=True)
@@ -418,6 +435,9 @@ class QueueScanner:
                     description=metadata["description"],
                     tags=metadata["tags"],
                     privacy=metadata["privacy"],
+                    source_job_id=metadata["source_job_id"],
+                    source_title=metadata["source_title"],
+                    source_url=metadata["source_url"],
                 )
             return False
         try:
@@ -431,6 +451,9 @@ class QueueScanner:
                 tags=metadata["tags"],
                 privacy=metadata["privacy"],
                 created_at=self.settings.now().isoformat(timespec="seconds"),
+                source_job_id=metadata["source_job_id"],
+                source_title=metadata["source_title"],
+                source_url=metadata["source_url"],
             )
         except DuplicateVideo:
             return False

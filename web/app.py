@@ -12,8 +12,10 @@ import threading
 import uuid
 from contextlib import asynccontextmanager
 from dataclasses import asdict
+from datetime import datetime
 from pathlib import Path
 from urllib.parse import urlparse
+from zoneinfo import ZoneInfo
 
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
@@ -333,10 +335,19 @@ def create_app() -> FastAPI:
         view: str = "queue",
         channel_id: str = "",
         q: str = "",
+        status: str = "",
     ) -> dict:
-        if view not in {"queue", "archive"}:
-            raise HTTPException(400, "view must be queue or archive")
-        statuses = _ARCHIVE_STATUSES if view == "archive" else _QUEUE_STATUSES
+        chosen = status.strip()
+        if chosen:
+            if chosen not in STATUSES:
+                raise HTTPException(400, "invalid status")
+            statuses = (chosen,)
+            newest = chosen == "failed"
+        else:
+            if view not in {"queue", "archive"}:
+                raise HTTPException(400, "view must be queue or archive")
+            statuses = _ARCHIVE_STATUSES if view == "archive" else _QUEUE_STATUSES
+            newest = view == "archive"
         channel = channel_id.strip() or None
         if channel and not CHANNEL_ID_RE.fullmatch(channel):
             raise HTTPException(400, "invalid channel id")
@@ -344,9 +355,17 @@ def create_app() -> FastAPI:
             statuses,
             channel_id=channel,
             query=q.strip() or None,
-            newest_first=view == "archive",
+            newest_first=newest,
         )
-        return {"videos": [_serialize_video(row) for row in rows]}
+        zone = ZoneInfo(request.app.state.settings.timezone)
+        today = datetime.now(zone).date()
+        deferred = request.app.state.db.deferred_same_source_ids(today, zone)
+        payload = []
+        for row in rows:
+            item = _serialize_video(row)
+            item["deferred_same_source"] = int(row["id"]) in deferred
+            payload.append(item)
+        return {"videos": payload}
 
     @app.get("/api/videos/{video_id}/thumb")
     async def video_thumb(video_id: int, request: Request) -> FileResponse:
@@ -396,9 +415,9 @@ def create_app() -> FastAPI:
                 privacy=parsed.fields.get("privacy", "public"),
                 size=parsed.written,
                 budget=budget,
-                source_job_id=parsed.fields.get("source_job_id", ""),
-                source_title=parsed.fields.get("source_title", ""),
-                source_url=parsed.fields.get("source_url", ""),
+                source_job_id=parsed.fields.get("source_job_id") or parsed.fields.get("job_id") or "",
+                source_title=parsed.fields.get("source_title") or parsed.fields.get("parent_title") or "",
+                source_url=parsed.fields.get("source_url") or parsed.fields.get("youtube_url") or "",
             )
             stored = Path(str(registered.pop("filepath", "")))
             if stored.is_file():
@@ -416,11 +435,22 @@ def create_app() -> FastAPI:
         _enqueue_upload(request, video_id)
         return JSONResponse({"ok": True, "id": video_id}, status_code=202)
 
+    @app.post("/api/videos/retry-all-failed")
+    async def retry_all_failed(request: Request) -> dict:
+        db: Database = request.app.state.db
+        ids = db.list_ids_by_status("failed")
+        requeued = db.requeue_failed(ids)
+        request.app.state.scheduler.notify_queue()
+        return {"ok": True, "requeued": requeued}
+
     @app.post("/api/videos/{video_id}/retry")
     async def retry(video_id: int, request: Request) -> JSONResponse:
         _require_status(request.app.state.db, video_id, {"failed"})
-        _enqueue_upload(request, video_id)
-        return JSONResponse({"ok": True, "id": video_id}, status_code=202)
+        requeued = request.app.state.db.requeue_failed([video_id])
+        if requeued != 1:
+            raise HTTPException(409, "Video is not failed")
+        request.app.state.scheduler.notify_queue()
+        return JSONResponse({"ok": True, "id": video_id, "status": "queued"}, status_code=202)
 
     @app.post("/api/videos/{video_id}/archive")
     async def archive_now(video_id: int, request: Request) -> JSONResponse:
@@ -573,7 +603,14 @@ def _serialize_video(row: dict) -> dict:
         "created_at": row.get("created_at"),
         "uploaded_at": row.get("uploaded_at"),
         "archived_at": row.get("archived_at"),
+        "updated_at": row.get("updated_at") or "",
         "publish_at": row.get("publish_at") or "",
+        "channel_label": channel_label(row["channel_id"]),
+        "thumbnail_url": f"/api/videos/{row['id']}/thumb",
+        "source_job_id": row.get("source_job_id") or "",
+        "source_title": row.get("source_title") or "",
+        "source_url": row.get("source_url") or "",
+        "deferred_same_source": False,
     }
 
 

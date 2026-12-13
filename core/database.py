@@ -5,8 +5,10 @@ from __future__ import annotations
 import json
 import sqlite3
 import threading
+from datetime import date, datetime
 from pathlib import Path
 from typing import Any, Sequence
+from zoneinfo import ZoneInfo
 
 from loguru import logger
 
@@ -47,7 +49,11 @@ CREATE TABLE IF NOT EXISTS videos (
     created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
     uploaded_at DATETIME,
     archived_at DATETIME,
-    publish_at DATETIME
+    publish_at DATETIME,
+    source_job_id TEXT,
+    source_title TEXT,
+    source_url TEXT,
+    updated_at DATETIME
 );
 
 CREATE INDEX IF NOT EXISTS idx_videos_status ON videos(status);
@@ -91,6 +97,7 @@ def _migrate_videos(conn: sqlite3.Connection) -> None:
         return
     if has_blocked and not has_publish:
         conn.execute("ALTER TABLE videos ADD COLUMN publish_at DATETIME")
+        _ensure_video_columns(conn)
         return
     for index in ("idx_videos_status", "idx_videos_channel", "idx_videos_uploaded_at"):
         conn.execute(f"DROP INDEX IF EXISTS {index}")
@@ -100,6 +107,70 @@ def _migrate_videos(conn: sqlite3.Connection) -> None:
     quoted = ", ".join(shared)
     conn.execute(f"INSERT INTO videos ({quoted}) SELECT {quoted} FROM videos_old")
     conn.execute("DROP TABLE videos_old")
+    _ensure_video_columns(conn)
+
+
+_EXTRA_VIDEO_COLUMNS = (
+    ("source_job_id", "TEXT"),
+    ("source_title", "TEXT"),
+    ("source_url", "TEXT"),
+    ("updated_at", "DATETIME"),
+)
+_COMMITTED_STATUSES = ("uploading", "uploaded_pending_archive", "archived")
+_JAKARTA = ZoneInfo("Asia/Jakarta")
+
+
+def _ensure_video_columns(conn: sqlite3.Connection) -> None:
+    present = {info[1] for info in conn.execute("PRAGMA table_info(videos)")}
+    for name, kind in _EXTRA_VIDEO_COLUMNS:
+        if name not in present:
+            conn.execute(f"ALTER TABLE videos ADD COLUMN {name} {kind}")
+
+
+def _stamp() -> str:
+    return datetime.now(_JAKARTA).isoformat(timespec="seconds")
+
+
+def normalize_title(value: str | None) -> str:
+    return " ".join(str(value or "").strip().lower().split())
+
+
+def source_key(row: dict[str, Any]) -> str:
+    """Identity of the parent video: job id, then URL, then normalized source title."""
+    job = str(row.get("source_job_id") or "").strip()
+    if job:
+        return "job:" + job
+    url = str(row.get("source_url") or "").strip().lower()
+    if url:
+        return "url:" + url
+    title = normalize_title(row.get("source_title"))
+    if title:
+        return "title:" + title
+    return ""
+
+
+def calendar_day(value: str | None, zone: ZoneInfo) -> date | None:
+    text = str(value or "").strip()
+    if not text:
+        return None
+    try:
+        moment = datetime.fromisoformat(text)
+    except ValueError:
+        return None
+    if moment.tzinfo is None:
+        moment = moment.replace(tzinfo=zone)
+    else:
+        moment = moment.astimezone(zone)
+    return moment.date()
+
+
+def committed_day(row: dict[str, Any], zone: ZoneInfo) -> date | None:
+    """The calendar day a clip is scheduled or was uploaded."""
+    for key in ("publish_at", "uploaded_at", "updated_at"):
+        found = calendar_day(row.get(key), zone)
+        if found is not None:
+            return found
+    return None
 
 
 def clip_error(message: str) -> str:
@@ -125,6 +196,7 @@ class Database:
         conn.execute("PRAGMA busy_timeout=30000")
         conn.executescript(SCHEMA)
         _migrate_videos(conn)
+        _ensure_video_columns(conn)
         conn.commit()
         self._conn = conn
         logger.info("SQLite ready at {} (journal_mode={})", self.path, mode)
@@ -160,6 +232,9 @@ class Database:
         tags: list[str],
         privacy: str,
         created_at: str,
+        source_job_id: str = "",
+        source_title: str = "",
+        source_url: str = "",
     ) -> int:
         with self._lock:
             try:
@@ -167,8 +242,9 @@ class Database:
                     """
                     INSERT INTO videos (
                         channel_id, filename, filepath, file_size_mb, title,
-                        description, tags_json, privacy, status, retry_count, created_at
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'queued', 0, ?)
+                        description, tags_json, privacy, status, retry_count, created_at,
+                        source_job_id, source_title, source_url, updated_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'queued', 0, ?, ?, ?, ?, ?)
                     """,
                     (
                         channel_id,
@@ -179,6 +255,10 @@ class Database:
                         description,
                         json.dumps(tags, ensure_ascii=False),
                         privacy,
+                        created_at,
+                        source_job_id,
+                        source_title,
+                        source_url,
                         created_at,
                     ),
                 )
@@ -196,12 +276,16 @@ class Database:
         description: str,
         tags: list[str],
         privacy: str,
+        source_job_id: str = "",
+        source_title: str = "",
+        source_url: str = "",
     ) -> None:
         with self._lock:
             self.conn.execute(
                 """
                 UPDATE videos
-                SET file_size_mb=?, title=?, description=?, tags_json=?, privacy=?
+                SET file_size_mb=?, title=?, description=?, tags_json=?, privacy=?,
+                    source_job_id=?, source_title=?, source_url=?
                 WHERE id=? AND status='queued'
                 """,
                 (
@@ -210,6 +294,9 @@ class Database:
                     description,
                     json.dumps(tags, ensure_ascii=False),
                     privacy,
+                    source_job_id,
+                    source_title,
+                    source_url,
                     video_id,
                 ),
             )
@@ -248,6 +335,72 @@ class Database:
                 (channel_id,),
             ).fetchone()
             return dict(row) if row else None
+
+    def next_diverse_queued(self, channel_id: str, day: date, zone: ZoneInfo) -> dict[str, Any] | None:
+        """Oldest queued clip that is not a duplicate title and not a repeat source that day."""
+        with self._lock:
+            queued = self._rows(
+                """
+                SELECT * FROM videos
+                WHERE channel_id=? AND status='queued'
+                ORDER BY created_at ASC, id ASC
+                """,
+                (channel_id,),
+            )
+            committed = self._rows(
+                f"""
+                SELECT * FROM videos
+                WHERE channel_id=? AND status IN ({",".join("?" for _ in _COMMITTED_STATUSES)})
+                """,
+                (channel_id, *_COMMITTED_STATUSES),
+            )
+        titles = {normalize_title(row.get("title")) for row in committed}
+        titles.discard("")
+        used = {
+            source_key(row)
+            for row in committed
+            if committed_day(row, zone) == day and source_key(row)
+        }
+        for row in queued:
+            title = normalize_title(row.get("title"))
+            if title and title in titles:
+                continue
+            key = source_key(row)
+            if key and key in used:
+                continue
+            return row
+        return None
+
+    def deferred_same_source_ids(self, day: date, zone: ZoneInfo) -> set[int]:
+        """Queued clips whose source video already has a clip scheduled or uploaded that day."""
+        with self._lock:
+            committed = self._rows(
+                f"""
+                SELECT * FROM videos
+                WHERE status IN ({",".join("?" for _ in _COMMITTED_STATUSES)})
+                """,
+                _COMMITTED_STATUSES,
+            )
+            queued = self._rows(
+                "SELECT * FROM videos WHERE status='queued'",
+                (),
+            )
+        used: dict[str, set[str]] = {}
+        for row in committed:
+            if committed_day(row, zone) != day:
+                continue
+            key = source_key(row)
+            if key:
+                used.setdefault(row["channel_id"], set()).add(key)
+        deferred: set[int] = set()
+        for row in queued:
+            key = source_key(row)
+            if key and key in used.get(row["channel_id"], set()):
+                deferred.add(int(row["id"]))
+        return deferred
+
+    def _rows(self, sql: str, params: Sequence[Any]) -> list[dict[str, Any]]:
+        return [dict(row) for row in self.conn.execute(sql, params).fetchall()]
 
     def list_videos(
         self,
@@ -348,13 +501,34 @@ class Database:
             cur = self.conn.execute(
                 """
                 UPDATE videos
-                SET status='uploading', error_message=NULL
+                SET status='uploading', error_message=NULL, updated_at=?
                 WHERE id=? AND status IN ('queued', 'failed')
                 """,
-                (video_id,),
+                (_stamp(), video_id),
             )
             self.conn.commit()
             return cur.rowcount == 1
+
+    def requeue_failed(self, video_ids: Sequence[int]) -> int:
+        """Put failed videos back in the queue and clear the previous error."""
+        ids = [int(video_id) for video_id in video_ids]
+        if not ids:
+            return 0
+        stamp = _stamp()
+        total = 0
+        with self._lock:
+            for video_id in ids:
+                cur = self.conn.execute(
+                    """
+                    UPDATE videos
+                    SET status='queued', error_message=NULL, retry_count=0, updated_at=?
+                    WHERE id=? AND status='failed'
+                    """,
+                    (stamp, video_id),
+                )
+                total += int(cur.rowcount)
+            self.conn.commit()
+        return total
 
     def mark_uploaded(self, video_id: int, platform_video_url: str | None, uploaded_at: str) -> bool:
         with self._lock:
@@ -438,10 +612,11 @@ class Database:
                 UPDATE videos
                 SET status='failed',
                     error_message=?,
-                    retry_count=retry_count+1
+                    retry_count=retry_count+1,
+                    updated_at=?
                 WHERE id=? AND status IN ('uploading', 'queued')
                 """,
-                (clip_error(message), video_id),
+                (clip_error(message), _stamp(), video_id),
             )
             self.conn.commit()
 

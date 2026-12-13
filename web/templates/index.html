@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="robots" content="noindex, nofollow">
   <title>pi-auto-uploader</title>
-  <script src="https://cdn.tailwindcss.com"></script>
+  <script src="https://cdn.tailwindcss.com?v=20261213b"></script>
   <style>
     [x-cloak] { display: none !important; }
     .folder-card { width: 148px; }
@@ -18,6 +18,8 @@
       background: rgba(24,24,27,0.9); padding: 6px;
     }
     .stock-card.is-failed { border-color: rgba(251,113,133,0.35); }
+    .failed-link { cursor: pointer; border-radius: 999px; padding: 1px 6px; color: #fecaca; background: rgba(244,63,94,0.16); }
+    .failed-link:hover { background: rgba(251,191,36,0.18); color: #fde68a; }
     .stock-media { position: relative; aspect-ratio: 9 / 16; overflow: hidden; border-radius: 8px; background: #000; }
     .stock-media img { width: 100%; height: 100%; object-fit: cover; display: block; }
     .stock-title {
@@ -103,7 +105,9 @@
         <p class="mt-3 text-sm text-zinc-300"><span class="tabular-nums" x-text="fmtGb(summary && summary.storage.free_gb)"></span> free</p>
         <p class="mt-1 text-xs text-zinc-500">
           <span x-text="(summary ? summary.storage.queued_count : 0) + ' queued'"></span>
-          <span x-show="summary && summary.failed_count > 0" class="text-red-300" x-text="' · ' + summary.failed_count + ' failed'"></span>
+          <button type="button" x-show="summary && summary.failed_count > 0" @click="openFailed()"
+            class="failed-link ml-1 text-xs font-medium"
+            x-text="'· ' + summary.failed_count + ' failed'"></button>
         </p>
         <p class="mt-2 text-xs" :class="!summary ? 'text-zinc-500' : (summary.storage.ingress_open ? 'text-emerald-300' : 'text-amber-300')"
            x-text="!summary ? 'Checking disk…' : (summary.storage.ingress_open ? 'Ingress open for Proxmox' : 'Ingress blocked — keep more than 4 GB free and stay inside the 18 GB buffer')"></p>
@@ -193,6 +197,7 @@
               </div>
               <p class="stock-title" :title="video.filename" x-text="fileTitle(video.filename)"></p>
               <p class="w-fit rounded px-1.5 py-0.5 text-[10px] font-medium" :class="statusClass(video.status)" x-text="statusLabel(video.status)"></p>
+              <p x-show="video.deferred_same_source" class="text-[10px] leading-snug text-amber-200/90">Besok (sumber sama hari ini)</p>
               <p x-show="video.error_message" class="stock-error" :title="video.error_message" x-text="video.error_message"></p>
               <div class="mt-auto flex flex-wrap gap-1">
                 <button type="button" x-show="video.status === 'queued'" @click="uploadNow(video)" :disabled="busyId === video.id"
@@ -426,6 +431,55 @@
         </div>
       </form>
     </div>
+
+    <div x-show="failedOpen" x-cloak @keydown.escape.window="closeFailed()" class="fixed inset-0 z-50 flex items-center justify-center p-4">
+      <button type="button" class="absolute inset-0 bg-black/70" @click="closeFailed()" aria-label="Tutup"></button>
+      <section class="relative flex max-h-[85vh] w-full max-w-3xl flex-col rounded-3xl border border-white/10 bg-zinc-950 shadow-2xl">
+        <header class="flex items-start justify-between gap-3 border-b border-white/10 px-5 py-4">
+          <div>
+            <h2 class="text-lg font-semibold">Upload Gagal (Failed)</h2>
+            <p class="mt-1 text-xs text-zinc-400">Coba lagi mengembalikan video ke antrian. Upload Now tetap bisa langsung.</p>
+          </div>
+          <div class="flex items-center gap-2">
+            <span class="rounded-full bg-rose-500/20 px-2.5 py-1 text-xs font-semibold text-rose-100" x-text="failedItems.length"></span>
+            <button type="button" @click="retryAllFailed()" :disabled="retryAllBusy || failedBusy || failedItems.length === 0"
+              class="rounded-full bg-amber-300 px-3 py-1.5 text-xs font-semibold text-zinc-950 disabled:opacity-50">
+              <span x-text="retryAllBusy ? 'Mencoba…' : 'Coba Lagi Semua'"></span>
+            </button>
+            <button type="button" @click="closeFailed()" class="rounded-full px-2 py-1 text-lg text-zinc-300 hover:bg-white/10" aria-label="Tutup">×</button>
+          </div>
+        </header>
+        <div class="overflow-y-auto px-5 py-4">
+          <p x-show="failedBusy" class="text-sm text-zinc-400">Memuat video gagal…</p>
+          <p x-show="!failedBusy && failedItems.length === 0" class="text-sm text-zinc-500">Tidak ada upload yang gagal.</p>
+          <ul class="space-y-3">
+            <template x-for="video in failedItems" :key="'fail-' + video.id">
+              <li class="flex gap-3 rounded-2xl border border-white/10 bg-zinc-900/80 p-3">
+                <div class="relative h-24 w-14 shrink-0 overflow-hidden rounded-lg bg-black">
+                  <img :src="video.thumbnail_url" alt="" class="h-full w-full object-cover" @error="$el.style.display='none'">
+                </div>
+                <div class="min-w-0 flex-1">
+                  <div class="flex flex-wrap items-center gap-2">
+                    <p class="truncate text-sm font-medium" x-text="video.title || fileTitle(video.filename)"></p>
+                    <span class="rounded-full bg-white/10 px-2 py-0.5 text-[10px] text-zinc-200" x-text="video.channel_label || channelName(video.channel_id)"></span>
+                  </div>
+                  <p class="mt-1 truncate text-[11px] text-zinc-500" x-text="video.filename"></p>
+                  <p class="mt-1 text-[11px] text-zinc-400" x-text="fmtTime(video.updated_at || video.created_at)"></p>
+                  <pre class="mt-2 max-h-24 overflow-auto whitespace-pre-wrap rounded-lg bg-black/50 px-2 py-1.5 font-mono text-[11px] leading-snug text-rose-100" x-text="video.error_message || 'Tidak ada pesan error'"></pre>
+                  <div class="mt-2 flex gap-2">
+                    <button type="button" @click="retryFailed(video)" :disabled="busyId === video.id || retryAllBusy"
+                      class="rounded-full bg-amber-300 px-3 py-1 text-[11px] font-semibold text-zinc-950 disabled:opacity-50"
+                      x-text="busyId === video.id ? 'Mencoba…' : 'Coba Lagi'"></button>
+                    <button type="button" @click="removeFailed(video)" :disabled="busyId === video.id"
+                      class="rounded-full bg-zinc-800 px-3 py-1 text-[11px] text-zinc-200 ring-1 ring-white/10 disabled:opacity-50">Hapus</button>
+                  </div>
+                </div>
+              </li>
+            </template>
+          </ul>
+        </div>
+      </section>
+    </div>
   </div>
 
   <script>
@@ -455,6 +509,10 @@
         accessSaving: false,
         newAccess: { ip: '', name: '' },
         busyId: null,
+        failedOpen: false,
+        failedItems: [],
+        failedBusy: false,
+        retryAllBusy: false,
         expandedError: null,
         error: '',
         notice: '',
@@ -492,6 +550,7 @@
         },
         async refreshVisible() {
           if (this.tab === 'queue') await this.refreshQueue();
+          if (this.failedOpen) await this.refreshFailed();
           if (this.tab === 'archive') await this.refreshArchive();
           if (this.tab === 'schedules' && !this.dirty) await this.refreshChannels();
           if (this.tab === 'access' && !this.accessDirty) await this.refreshAccess();
@@ -638,6 +697,48 @@
         },
         async uploadNow(video) { await this.act('/api/videos/' + video.id + '/upload', video.id); },
         async retry(video) { await this.act('/api/videos/' + video.id + '/retry', video.id); },
+        openFailed() {
+          this.failedOpen = true;
+          this.refreshFailed();
+        },
+        closeFailed() {
+          this.failedOpen = false;
+        },
+        async refreshFailed() {
+          this.failedBusy = true;
+          try {
+            const params = new URLSearchParams({ status: 'failed' });
+            this.failedItems = await this.loadVideos(params);
+          } finally {
+            this.failedBusy = false;
+          }
+        },
+        async retryFailed(video) {
+          await this.act('/api/videos/' + video.id + '/retry', video.id);
+          if (this.failedOpen) await this.refreshFailed();
+        },
+        async removeFailed(video) {
+          await this.remove(video);
+          if (this.failedOpen) await this.refreshFailed();
+        },
+        async retryAllFailed() {
+          if (!this.failedItems.length) return;
+          this.retryAllBusy = true;
+          this.error = '';
+          try {
+            const res = await fetch('/api/videos/retry-all-failed', { method: 'POST' });
+            if (!res.ok) throw new Error(await readError(res));
+            const body = await res.json();
+            this.notice = (body.requeued || 0) + ' video dikembalikan ke antrian.';
+            await this.refreshSummary();
+            await this.refreshQueue();
+            await this.refreshFailed();
+          } catch (err) {
+            this.error = err.message || 'Coba lagi gagal';
+          } finally {
+            this.retryAllBusy = false;
+          }
+        },
         async archiveNow(video) { await this.act('/api/videos/' + video.id + '/archive', video.id); },
         async remove(video) {
           if (!confirm('Delete ' + video.filename + ' from the Pi?')) return;
@@ -979,6 +1080,6 @@
       }
     }
   </script>
-  <script defer src="https://cdn.jsdelivr.net/npm/alpinejs@3.14.9/dist/cdn.min.js"></script>
+  <script defer src="https://cdn.jsdelivr.net/npm/alpinejs@3.14.9/dist/cdn.min.js?v=20261213b"></script>
 </body>
 </html>

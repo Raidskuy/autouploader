@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 from datetime import datetime, timedelta
+from zoneinfo import ZoneInfo
 from pathlib import Path
 
 from apscheduler.schedulers.asyncio import AsyncIOScheduler
@@ -211,6 +212,13 @@ class UploaderScheduler:
         )
         logger.info("Manual upload queued for {}", video["filename"])
 
+    def notify_queue(self) -> None:
+        """Look again for a due slot after a failed video returns to the queue."""
+        try:
+            self._enqueue_due_if_idle()
+        except Exception:
+            logger.exception("Schedule check failed")
+
     def request_archive(self, video_id: int) -> None:
         video = self.db.get_video(video_id)
         if video is None:
@@ -388,13 +396,26 @@ class UploaderScheduler:
                 continue
             open_slots = [slot for slot in channel.upload_times if in_prep_window(slot, now)]
             open_slots.sort(key=lambda slot: publish_moment(now, slot))
+            zone = ZoneInfo(self.settings.timezone)
+            noted_deferral = False
             for slot in open_slots:
-                publish = publish_moment(now, slot).isoformat(timespec="seconds")
+                publish_at = publish_moment(now, slot)
+                publish = publish_at.isoformat(timespec="seconds")
                 if self.db.video_for_publish(channel.id, publish) is not None:
                     continue
-                video = self.db.oldest_queued(channel.id)
+                video = self.db.next_diverse_queued(
+                    channel.id,
+                    publish_at.astimezone(zone).date(),
+                    zone,
+                )
                 if video is not None:
                     return video, channel, publish
+                if not noted_deferral and self.db.oldest_queued(channel.id) is not None:
+                    logger.info(
+                        "Deferred scheduled upload for {}: remaining clips repeat a title or today's source video",
+                        channel.id,
+                    )
+                    noted_deferral = True
         return None
 
     def schedule_board(self) -> list[dict]:
@@ -405,7 +426,9 @@ class UploaderScheduler:
             if not channel.enabled:
                 continue
             label = channel_label(channel.id, channel.name)
-            upcoming = self.db.oldest_queued(channel.id)
+            zone = ZoneInfo(self.settings.timezone)
+            upcoming = None
+            upcoming_day = None
             claimed_next = False
             for publish in board_occurrences(now, channel.upload_times):
                 stamp = publish.isoformat(timespec="seconds")
@@ -415,6 +438,10 @@ class UploaderScheduler:
                 if assigned is not None:
                     filename = assigned["filename"]
                 elif state in {"menunggu", "sedang_upload"} or (state == "terjadwal" and not claimed_next):
+                    day = publish.astimezone(zone).date()
+                    if upcoming_day != day:
+                        upcoming = self.db.next_diverse_queued(channel.id, day, zone)
+                        upcoming_day = day
                     filename = upcoming["filename"] if upcoming else ""
                     if state in {"menunggu", "terjadwal"}:
                         claimed_next = True
