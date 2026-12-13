@@ -39,6 +39,12 @@ VISIBILITY = {
     "private": "PRIVATE",
 }
 _DISMISS_RE = re.compile(r"^(Close|Dismiss|Got it|Continue|Tutup|Mengerti|Lanjutkan)$", re.I)
+_SCRIM_DISMISS_RE = re.compile(r"^(Close|Dismiss|Not now|Cancel|Tutup|Nanti|Batal|Got it|Mengerti)$", re.I)
+_UPLOAD_CHILD_DIALOGS = (
+    "ytcp-uploads-reuse-details-selection-dialog",
+    "ytcp-feature-discovery",
+    "ytcp-uploads-dialog tp-yt-paper-dialog tp-yt-paper-dialog",
+)
 _CREATE_RE = re.compile(r"^(Create|Buat)$", re.I)
 _UPLOAD_ITEM_RE = re.compile(r"Upload videos?|Unggah video", re.I)
 _FILE_BUTTON_RE = re.compile(r"Select files|Pilih file", re.I)
@@ -308,6 +314,87 @@ class YouTubeShortsUploader(BaseUploader):
             except Exception:
                 return
 
+    async def _clear_upload_dialog_scrim(self, page) -> None:
+        """Close a child popup whose scrim is blocking the metadata editor."""
+        if not await self._upload_scrim_blocking(page):
+            return
+        logger.info("Upload dialog scrim is covering the metadata editor")
+        for selector in _UPLOAD_CHILD_DIALOGS:
+            try:
+                dialogs = page.locator(selector)
+                count = await dialogs.count()
+            except Exception:
+                continue
+            for index in range(min(count, 3)):
+                dialog = dialogs.nth(index)
+                try:
+                    if not await dialog.is_visible():
+                        continue
+                except Exception:
+                    continue
+                buttons = dialog.get_by_role("button", name=_SCRIM_DISMISS_RE)
+                try:
+                    button_count = await buttons.count()
+                except Exception:
+                    button_count = 0
+                for button_index in range(min(button_count, 6)):
+                    button = buttons.nth(button_index)
+                    try:
+                        if not await button.is_visible():
+                            continue
+                        if await _is_upload_main_close(button):
+                            continue
+                        await button.click(timeout=2_000)
+                        await page.wait_for_timeout(300)
+                        break
+                    except Exception:
+                        continue
+                if not await self._upload_scrim_visible(page):
+                    return
+        if not await self._upload_scrim_visible(page):
+            return
+        await page.keyboard.press("Escape")
+        await page.wait_for_timeout(300)
+        if not await self._upload_dialog_open(page):
+            logger.warning("Escape closed the upload dialog while clearing the scrim")
+
+    async def _upload_scrim_blocking(self, page) -> bool:
+        if await self._upload_scrim_visible(page):
+            return True
+        for selector in _UPLOAD_CHILD_DIALOGS:
+            try:
+                node = page.locator(selector).first
+                if await node.count() and await node.is_visible():
+                    return True
+            except Exception:
+                continue
+        return False
+
+    async def _upload_scrim_visible(self, page) -> bool:
+        scrim = page.locator("ytcp-uploads-dialog .dialog-scrim")
+        try:
+            count = await scrim.count()
+        except Exception:
+            return False
+        for index in range(min(count, 4)):
+            try:
+                blocking = await scrim.nth(index).evaluate(
+                    """(el) => {
+                        const style = getComputedStyle(el);
+                        if (style.display === 'none' || style.visibility === 'hidden') return false;
+                        if (style.pointerEvents === 'none') return false;
+                        const opacity = parseFloat(style.opacity || '1');
+                        if (Number.isNaN(opacity) || opacity < 0.05) return false;
+                        const rect = el.getBoundingClientRect();
+                        return rect.width > 20 && rect.height > 20;
+                    }"""
+                )
+            except Exception:
+                continue
+            if blocking:
+                return True
+        return False
+
     async def _ensure_upload_dialog(self, page) -> bool:
         try:
             await page.locator(
@@ -413,6 +500,7 @@ class YouTubeShortsUploader(BaseUploader):
         if await description.count():
             await _replace_text(page, description, metadata["description"])
         await self._set_audience(page, made_for_kids=bool(metadata["made_for_kids"]))
+        await self._clear_upload_dialog_scrim(page)
         await self._set_tags(page, metadata["tags"])
 
     async def _set_audience(self, page, *, made_for_kids: bool) -> None:
@@ -433,20 +521,22 @@ class YouTubeShortsUploader(BaseUploader):
     async def _set_tags(self, page, tags: list[str]) -> None:
         if not tags:
             return
-        box = page.locator("#tags-container input, #tags-container #text-input").first
-        if not await box.count() or not await box.is_visible():
-            toggle = page.locator("#toggle-button").first
-            if await toggle.count():
-                await toggle.click()
         try:
+            box = page.locator("#tags-container input, #tags-container #text-input").first
+            if not await box.count() or not await box.is_visible():
+                toggle = page.locator("ytcp-video-metadata-editor #toggle-button, #toggle-button").first
+                if await toggle.count():
+                    try:
+                        await toggle.click(timeout=5_000)
+                    except Exception:
+                        await toggle.click(timeout=5_000, force=True)
             await box.wait_for(state="visible", timeout=8_000)
-        except Exception:
-            logger.warning("Tags field was not visible; continuing without tags")
-            return
-        for tag in tags:
-            await box.click()
-            await box.fill(tag)
-            await box.press("Enter")
+            for tag in tags:
+                await box.click()
+                await box.fill(tag)
+                await box.press("Enter")
+        except Exception as exc:
+            logger.warning("Could not set optional tags ({}); continuing upload", exc)
 
     async def _advance_to_visibility(self, page) -> None:
         for _ in range(4):
@@ -455,6 +545,7 @@ class YouTubeShortsUploader(BaseUploader):
             button = page.locator("#next-button").first
             await button.wait_for(state="visible", timeout=30_000)
             await self._wait_enabled(page, "#next-button")
+            await self._clear_upload_dialog_scrim(page)
             await button.click()
             await page.wait_for_timeout(800)
         if not await self._visibility_visible(page):
@@ -1223,6 +1314,29 @@ def _format_studio_date(moment: datetime, sample: str) -> str:
     if english:
         return f"{_EN_MONTHS[moment.month - 1]} {moment.day}, {moment.year}"
     return f"{moment.day} {_ID_MONTHS[moment.month - 1]} {moment.year}"
+
+
+async def _is_upload_main_close(button) -> bool:
+    """The upload wizard's own close control. Nested popup closes are safe to click."""
+    try:
+        return bool(await button.evaluate(
+            """(el) => {
+                const close = el.id === 'close-button' ? el : el.closest('#close-button');
+                if (!close) return false;
+                const upload = close.closest('ytcp-uploads-dialog');
+                if (!upload) return false;
+                if (close.closest('ytcp-uploads-reuse-details-selection-dialog, ytcp-feature-discovery')) {
+                    return false;
+                }
+                const paper = close.closest('tp-yt-paper-dialog');
+                if (paper && paper.parentElement && paper.parentElement.closest('tp-yt-paper-dialog')) {
+                    return false;
+                }
+                return true;
+            }"""
+        ))
+    except Exception:
+        return False
 
 
 async def _is_checked(radio) -> bool:
