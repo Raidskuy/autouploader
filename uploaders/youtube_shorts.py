@@ -135,7 +135,6 @@ class YouTubeShortsUploader(BaseUploader):
                 step = "publish"
                 url = await self._extract_url(page)
                 await self._publish(page)
-                await self._dismiss_review_dialog(page)
                 self._raise_if_blocked(await self._body_text(page))
                 url = await self._extract_url(page) or url
                 if not url:
@@ -298,7 +297,7 @@ class YouTubeShortsUploader(BaseUploader):
                 continue
             try:
                 upload = page.locator("ytcp-uploads-dialog").first
-                if await upload.count() and await upload.is_visible():
+                if await upload.count():
                     return
             except Exception:
                 return
@@ -312,13 +311,28 @@ class YouTubeShortsUploader(BaseUploader):
                 return
 
     async def _ensure_upload_dialog(self, page) -> bool:
+        try:
+            await page.locator(
+                "ytcp-uploads-dialog, ytcp-uploads-file-picker, input[type='file']"
+            ).first.wait_for(state="attached", timeout=15_000)
+        except Exception:
+            logger.info("Upload surface was not attached within 15s of the direct URL")
+        if await self._upload_dialog_open(page):
+            return True
         for attempt in range(1, 4):
             await self._dismiss_studio_overlays(page)
-            if await self._upload_surface_present(page):
+            if await self._upload_dialog_open(page) or await self._upload_surface_present(page):
                 return True
             logger.info("Upload dialog missing at {} (attempt {}/3)", page.url, attempt)
-            await self._click_create_upload(page)
-        return await self._upload_surface_present(page)
+            if await self._click_create_upload(page):
+                return True
+        return await self._upload_dialog_open(page) or await self._upload_surface_present(page)
+
+    async def _upload_dialog_open(self, page) -> bool:
+        try:
+            return await page.locator("ytcp-uploads-dialog").count() > 0
+        except Exception:
+            return False
 
     async def _upload_surface_present(self, page) -> bool:
         try:
@@ -328,6 +342,16 @@ class YouTubeShortsUploader(BaseUploader):
             return False
 
     async def _click_create_upload(self, page) -> bool:
+        try:
+            if await page.locator("ytcp-uploads-dialog").count():
+                logger.info("Upload dialog is already open; not clicking Create")
+                return True
+            backdrop = page.locator("tp-yt-iron-overlay-backdrop.opened").first
+            if await backdrop.count() and await backdrop.is_visible():
+                logger.info("An overlay backdrop is open; not clicking Create behind it")
+                return False
+        except Exception:
+            pass
         try:
             create = page.locator("#upload-icon").first
             try:
@@ -513,18 +537,30 @@ class YouTubeShortsUploader(BaseUploader):
             return
         raise UploadStepError("schedule", f"Could not set the YouTube publish time to {typed}")
 
-    async def _dismiss_review_dialog(self, page) -> None:
-        text = await self._body_text(page)
-        if not re.search(r"masih memeriksa|still checking your content|periksa lagi konten", text, re.I):
-            return
-        button = page.get_by_role("button", name=re.compile(r"^(Oke|OK|Okay)$", re.I))
-        if not await button.count():
-            button = page.locator("ytcp-button, tp-yt-paper-button, button").filter(
-                has_text=re.compile(r"^(Oke|OK|Okay)$", re.I)
-            )
-        if await button.count():
-            await button.first.click()
-            logger.info("Dismissed the YouTube content-check dialog")
+    async def _confirm_publish_anyway(self, page) -> bool:
+        """Accept Checks-still-running. Closing that dialog saves the video as a draft."""
+        selectors = (
+            "ytcp-confirmation-dialog #confirm-button",
+            "tp-yt-paper-dialog #confirm-button",
+        )
+        for selector in selectors:
+            button = page.locator(selector).first
+            try:
+                if await button.count() and await button.is_visible():
+                    await button.click(timeout=5_000)
+                    logger.info("Confirmed Publish anyway on the content-check dialog")
+                    return True
+            except Exception:
+                continue
+        label = page.get_by_role("button", name=_ANYWAY_RE).first
+        try:
+            if await label.count() and await label.is_visible():
+                await label.click(timeout=5_000)
+                logger.info("Confirmed Publish anyway on the content-check dialog")
+                return True
+        except Exception:
+            return False
+        return False
 
     async def _body_text(self, page) -> str:
         try:
@@ -618,13 +654,19 @@ class YouTubeShortsUploader(BaseUploader):
                 await label.click(timeout=8_000)
             except Exception as exc:
                 raise UploadStepError("publish", "Done button was not clickable") from exc
-        try:
-            await page.wait_for_function(_PUBLISH_CONFIRM_JS, timeout=30_000)
-        except Exception as exc:
-            raise UploadStepError(
-                "publish",
-                "Publish confirmation did not appear. The video may still be a draft.",
-            ) from exc
+        deadline = time.monotonic() + 30
+        while time.monotonic() < deadline:
+            await self._confirm_publish_anyway(page)
+            try:
+                if await page.evaluate(_PUBLISH_CONFIRM_JS):
+                    return
+            except Exception:
+                pass
+            await asyncio.sleep(1)
+        raise UploadStepError(
+            "publish",
+            "Publish confirmation did not appear. The video may still be a draft.",
+        )
 
     async def _extract_url(self, page) -> str:
         href = ""
@@ -872,6 +914,10 @@ _FOR_KIDS_RE = re.compile(
     re.I,
 )
 _SCHEDULE_RE = re.compile(r"^(Schedule|Jadwalkan)$", re.I)
+_ANYWAY_RE = re.compile(
+    r"Publish anyway|Schedule anyway|Tetap publikasikan|Tetap jadwalkan",
+    re.I,
+)
 _VISIBILITY_RE = {
     "PUBLIC": re.compile(r"^(Public|Publik)$", re.I),
     "UNLISTED": re.compile(r"^(Unlisted|Tidak tercantum|Tidak publik)$", re.I),
@@ -902,10 +948,12 @@ def _limit_tags(tags: list[str]) -> list[str]:
 _PUBLISH_CONFIRM_JS = r"""() => {
     const text = (document.body && document.body.innerText || '').toLowerCase();
     if (document.querySelector('ytcp-video-share-dialog')) return true;
-    return text.includes('video published')
+    if (text.includes('video published')
         || text.includes('video scheduled')
         || text.includes('video dipublikasikan')
-        || text.includes('video dijadwalkan');
+        || text.includes('video dijadwalkan')) return true;
+    if (document.querySelector('ytcp-uploads-dialog, ytcp-confirmation-dialog')) return false;
+    return !/\bdraf\b|\bdraft\b/.test(text);
 }"""
 
 
