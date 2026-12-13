@@ -545,51 +545,59 @@ class YouTubeShortsUploader(BaseUploader):
         raise UploadStepError("schedule", f"Could not select {publish_at.date()} on the YouTube calendar")
 
     async def _pick_schedule_time(self, page, publish_at: datetime) -> None:
-        typed = publish_at.strftime("%H:%M")
         field = page.locator("#time-of-day-container input").locator("visible=true").first
         if not await _has_locator(field):
             field = page.locator(
-                "#second-container ytcp-time-of-day-picker input, #second-container input"
+                "#second-container ytcp-time-of-day-picker input, #second-container #time-of-day-trigger input"
             ).locator("visible=true").first
-        if await _has_locator(field):
-            await _fill_time_field(field, typed)
-            return
-        opener = page.locator("#second-container #time-of-day-trigger").locator("visible=true").first
-        if await _has_locator(opener):
-            await _click_locator(opener)
-            opened = page.locator("ytcp-time-of-day-picker input, #time-of-day-container input").locator("visible=true").first
-            if await _has_locator(opened):
-                await _fill_time_field(opened, typed)
-                return
-        option = page.locator("tp-yt-paper-item").locator("visible=true").filter(
-            has_text=re.compile(rf"^{re.escape(typed)}$")
-        ).first
-        if await _has_locator(option):
-            await option.click()
-            return
-        raise UploadStepError("schedule", f"Could not set the YouTube publish time to {typed}")
+        if not await _has_locator(field):
+            opener = page.locator("#second-container #time-of-day-trigger").locator("visible=true").first
+            if await _has_locator(opener):
+                await _click_locator(opener)
+                field = page.locator(
+                    "ytcp-time-of-day-picker input, #time-of-day-container input"
+                ).locator("visible=true").first
+        if not await _has_locator(field):
+            raise UploadStepError("schedule", "Could not find the YouTube publish time field")
+        await _commit_schedule_time(page, field, publish_at)
+        if not await _wait_done_enabled(page, 5_000):
+            logger.warning("Schedule time was set but #done-button was still disabled")
 
     async def _confirm_publish_anyway(self, page) -> bool:
         """Accept Checks-still-running. Closing that dialog saves the video as a draft."""
+        dialog = page.locator("ytcp-confirmation-dialog, tp-yt-paper-dialog, ytcp-dialog")
         selectors = (
             "ytcp-confirmation-dialog #confirm-button",
             "tp-yt-paper-dialog #confirm-button",
+            "ytcp-dialog #confirm-button",
             "#confirm-button",
         )
         for selector in selectors:
-            button = page.locator(selector).first
+            button = page.locator(selector).locator("visible=true").first
             try:
-                if await button.count() and await button.is_visible():
-                    await button.click(timeout=5_000)
-                    logger.info("Confirmed Publish anyway on the content-check dialog")
-                    return True
+                if not await button.count() or not await button.is_visible():
+                    continue
+                label = " ".join((await button.inner_text()).split())
+                if _CANCEL_RE.search(label):
+                    continue
+                await button.click(timeout=5_000)
+                logger.info("Confirmed Schedule anyway on the content-check dialog")
+                return True
             except Exception:
                 continue
-        label = page.get_by_role("button", name=_ANYWAY_RE).first
+        label = dialog.get_by_role("button", name=_ANYWAY_RE).locator("visible=true").first
         try:
             if await label.count() and await label.is_visible():
                 await label.click(timeout=5_000)
-                logger.info("Confirmed Publish anyway on the content-check dialog")
+                logger.info("Confirmed Schedule anyway on the content-check dialog")
+                return True
+        except Exception:
+            return False
+        text = dialog.get_by_text(_ANYWAY_RE).locator("visible=true").first
+        try:
+            if await text.count() and await text.is_visible():
+                await text.click(timeout=5_000)
+                logger.info("Confirmed Schedule anyway on the content-check dialog")
                 return True
         except Exception:
             return False
@@ -670,14 +678,21 @@ class YouTubeShortsUploader(BaseUploader):
 
     async def _publish(self, page) -> None:
         await self._wait_for_upload_transfer(page)
-        button = page.locator("#done-button").first
+        button = page.locator("#done-button").locator("visible=true").first
         clicked = False
         try:
-            await self._wait_enabled(page, "#done-button")
+            await self._wait_enabled(page, "#done-button", timeout=5_000)
             await button.click(timeout=8_000)
             clicked = True
         except Exception:
-            logger.warning("Done button id was not clickable; trying the publish label")
+            logger.warning("Done button was not enabled within 5s; waiting for processing to finish")
+        if not clicked:
+            try:
+                await self._wait_enabled(page, "#done-button")
+                await button.click(timeout=8_000)
+                clicked = True
+            except Exception:
+                logger.warning("Done button id was not clickable; trying the publish label")
         if not clicked:
             label = page.get_by_role(
                 "button",
@@ -687,7 +702,7 @@ class YouTubeShortsUploader(BaseUploader):
                 await label.click(timeout=8_000)
             except Exception as exc:
                 raise UploadStepError("publish", "Done button was not clickable") from exc
-        deadline = time.monotonic() + 30
+        deadline = time.monotonic() + 25
         while time.monotonic() < deadline:
             await self._confirm_publish_anyway(page)
             try:
@@ -695,11 +710,21 @@ class YouTubeShortsUploader(BaseUploader):
                     return
             except Exception:
                 pass
-            await asyncio.sleep(1)
+            await asyncio.sleep(0.5)
+        await self._save_publish_debug(page)
         raise UploadStepError(
             "publish",
             "Publish confirmation did not appear. The video may still be a draft.",
         )
+
+    async def _save_publish_debug(self, page) -> None:
+        target = self.settings.data_dir / "debug_publish_fail.png"
+        try:
+            target.parent.mkdir(parents=True, exist_ok=True)
+            await page.screenshot(path=str(target), full_page=False)
+            logger.error("Saved publish failure screenshot to {}", target)
+        except Exception:
+            logger.exception("Could not save {}", target)
 
     async def _extract_url(self, page) -> str:
         href = ""
@@ -715,8 +740,8 @@ class YouTubeShortsUploader(BaseUploader):
             return f"https://youtu.be/{match.group(1)}"
         return ""
 
-    async def _wait_enabled(self, page, selector: str) -> None:
-        await page.wait_for_function(_ENABLED_JS, arg=selector, timeout=60_000)
+    async def _wait_enabled(self, page, selector: str, timeout: int = 60_000) -> None:
+        await page.wait_for_function(_ENABLED_JS, arg=selector, timeout=timeout)
 
     async def _screenshot(self, page, channel_id: str, step: str) -> None:
         safe_channel = re.sub(r"[^A-Za-z0-9._-]+", "_", channel_id or "channel")
@@ -902,11 +927,124 @@ async def _fill_date_field(page, field, publish_at: datetime) -> None:
         return
 
 
-async def _fill_time_field(field, typed: str) -> None:
+async def _commit_schedule_time(page, field, publish_at: datetime) -> None:
+    """Type or pick the time using the separator Studio is already showing."""
     await field.click()
-    await field.fill(typed)
-    await field.press("Enter")
-    await field.press("Tab")
+    await page.wait_for_timeout(400)
+    sample = await _time_format_sample(page, field)
+    formatted = _format_studio_time(publish_at, sample)
+    if not await _click_matching_time(page, publish_at):
+        await field.click()
+        await field.fill("")
+        await field.fill(formatted)
+        await field.press("Enter")
+    try:
+        await field.press("Tab")
+    except Exception:
+        pass
+
+
+async def _time_format_sample(page, field) -> str:
+    chunks = []
+    try:
+        current = await field.input_value()
+        if current:
+            chunks.append(current)
+    except Exception:
+        pass
+    try:
+        placeholder = await field.get_attribute("placeholder")
+        if placeholder:
+            chunks.append(placeholder)
+    except Exception:
+        pass
+    options = page.locator(
+        "#time-of-day-container tp-yt-paper-item:visible, "
+        "ytcp-time-of-day-picker tp-yt-paper-item:visible, "
+        "tp-yt-paper-listbox:visible tp-yt-paper-item"
+    ).locator("visible=true")
+    try:
+        count = min(await options.count(), 16)
+    except Exception:
+        count = 0
+    for index in range(count):
+        try:
+            chunks.append(" ".join((await options.nth(index).inner_text()).split()))
+        except Exception:
+            continue
+    return " ".join(chunks)
+
+
+async def _click_matching_time(page, publish_at: datetime) -> bool:
+    target = publish_at.hour * 60 + publish_at.minute
+    options = page.locator(
+        "#time-of-day-container tp-yt-paper-item:visible, "
+        "ytcp-time-of-day-picker tp-yt-paper-item:visible, "
+        "tp-yt-paper-listbox:visible tp-yt-paper-item"
+    ).locator("visible=true")
+    try:
+        count = await options.count()
+    except Exception:
+        return False
+    for index in range(min(count, 48)):
+        option = options.nth(index)
+        try:
+            text = " ".join((await option.inner_text()).split())
+        except Exception:
+            continue
+        if _clock_minutes(text) == target:
+            await option.click()
+            return True
+    return False
+
+
+async def _wait_done_enabled(page, timeout_ms: int) -> bool:
+    deadline = time.monotonic() + (timeout_ms / 1000)
+    while time.monotonic() < deadline:
+        try:
+            if await page.evaluate(_ENABLED_JS, "#done-button"):
+                return True
+        except Exception:
+            return False
+        await asyncio.sleep(0.25)
+    return False
+
+
+def _format_studio_time(moment: datetime, sample: str) -> str:
+    """Match Studio's clock text. Indonesian Studio uses 19.00, not 19:00."""
+    text = sample or ""
+    dot_hits = len(re.findall(r"\d{1,2}\.\d{2}", text))
+    colon_hits = len(re.findall(r"\d{1,2}:\d{2}", text))
+    if dot_hits or colon_hits:
+        separator = "." if dot_hits >= colon_hits else ":"
+    else:
+        separator = "."
+    minute = f"{moment.minute:02d}"
+    if re.search(r"\b(am|pm)\b", text, re.I):
+        suffix = "PM" if moment.hour >= 12 else "AM"
+        if re.search(r"\b(am|pm)\b", text) and not re.search(r"\b(AM|PM)\b", text):
+            suffix = suffix.lower()
+        hour12 = moment.hour % 12 or 12
+        return f"{hour12}{separator}{minute} {suffix}"
+    return f"{moment.hour:02d}{separator}{minute}"
+
+
+def _clock_minutes(text: str) -> int | None:
+    match = re.search(r"(\d{1,2})[.:](\d{2})\s*(am|pm)?", text or "", re.I)
+    if not match:
+        return None
+    hour = int(match.group(1))
+    minute = int(match.group(2))
+    suffix = (match.group(3) or "").lower()
+    if suffix == "pm" and hour < 12:
+        hour += 12
+    elif suffix == "am" and hour == 12:
+        hour = 0
+    elif not suffix and hour > 23:
+        return None
+    if minute > 59 or hour > 23:
+        return None
+    return hour * 60 + minute
 
 
 _ID_MONTHS = ("Jan", "Feb", "Mar", "Apr", "Mei", "Jun", "Jul", "Agu", "Sep", "Okt", "Nov", "Des")
@@ -1041,6 +1179,7 @@ _ANYWAY_RE = re.compile(
     r"Publish anyway|Schedule anyway|Tetap publikasikan|Tetap jadwalkan",
     re.I,
 )
+_CANCEL_RE = re.compile(r"^(cancel|batal|tutup|close|dismiss|oke|ok)$", re.I)
 _VISIBILITY_RE = {
     "PUBLIC": re.compile(r"^(Public|Publik)$", re.I),
     "UNLISTED": re.compile(r"^(Unlisted|Tidak tercantum|Tidak publik)$", re.I),
@@ -1069,14 +1208,27 @@ def _limit_tags(tags: list[str]) -> list[str]:
 
 
 _PUBLISH_CONFIRM_JS = r"""() => {
-    const text = (document.body && document.body.innerText || '').toLowerCase();
-    if (document.querySelector('ytcp-video-share-dialog')) return true;
-    if (text.includes('video published')
-        || text.includes('video scheduled')
-        || text.includes('video dipublikasikan')
-        || text.includes('video dijadwalkan')) return true;
-    if (document.querySelector('ytcp-uploads-dialog, ytcp-confirmation-dialog')) return false;
-    return !/\bdraf\b|\bdraft\b/.test(text);
+    const text = (document.body && document.body.innerText) || '';
+    const lower = text.toLowerCase();
+    const shown = (el) => {
+        if (!el || !el.isConnected) return false;
+        if (el.hasAttribute('hidden') || el.getAttribute('aria-hidden') === 'true') return false;
+        const style = window.getComputedStyle(el);
+        if (style.display === 'none' || style.visibility === 'hidden') return false;
+        const rect = el.getBoundingClientRect();
+        return rect.width > 0 && rect.height > 0;
+    };
+    const share = document.querySelector('ytcp-video-share-dialog');
+    if (shown(share)) return true;
+    const uploads = document.querySelector('ytcp-uploads-dialog');
+    const confirm = document.querySelector('ytcp-confirmation-dialog');
+    const uploadsOpen = shown(uploads);
+    const confirmOpen = shown(confirm);
+    const toasted = /video published|video scheduled|video dipublikasikan|video dijadwalkan|dijadwalkan untuk|scheduled for/.test(lower);
+    if (toasted && !uploadsOpen && !confirmOpen) return true;
+    if (uploadsOpen || confirmOpen) return false;
+    if (/\bdraf\b|\bdraft\b/.test(lower)) return false;
+    return /scheduled|dijadwalkan|\bpublic\b|\bpublik\b|\bpending\b/.test(lower) || !shown(uploads);
 }"""
 
 
