@@ -470,68 +470,86 @@ class YouTubeShortsUploader(BaseUploader):
             return False
 
     async def _apply_schedule(self, page, publish_at: datetime) -> None:
-        radio = page.locator("tp-yt-paper-radio-button[name='SCHEDULE']").first
-        try:
-            if await radio.count():
-                await radio.click(timeout=8_000)
-        except Exception:
-            logger.info("Schedule radio was not clicked directly")
-        if not await self._schedule_expanded(page):
-            expand = page.locator("#second-container, #second-container-expand-button").first
-            try:
-                if await expand.count():
-                    await expand.click(timeout=8_000)
-            except Exception:
-                logger.info("Schedule container was not clicked")
-        if not await self._schedule_expanded(page):
-            label = page.locator("ytcp-video-visibility-select").get_by_text(_SCHEDULE_RE).first
-            await label.click(timeout=8_000)
-        if not await self._schedule_expanded(page):
-            raise UploadStepError("schedule", "Schedule section did not expand")
+        await self._expand_schedule(page)
         await self._pick_schedule_date(page, publish_at)
         await self._pick_schedule_time(page, publish_at)
         logger.info("Scheduled YouTube publish for {}", publish_at.isoformat(timespec="minutes"))
 
-    async def _schedule_expanded(self, page) -> bool:
-        expand = page.locator("#second-container-expand-button").first
+    async def _expand_schedule(self, page) -> None:
+        panel = page.locator("ytcp-video-visibility-select")
+        candidates = (
+            page.locator("tp-yt-paper-radio-button[name='SCHEDULE']").first,
+            page.locator("#schedule-radio-button").first,
+            panel.locator("#second-container").first,
+            panel.get_by_text(_SCHEDULE_RE).first,
+        )
+        for candidate in candidates:
+            try:
+                if not await candidate.count():
+                    continue
+            except Exception:
+                continue
+            await _click_locator(candidate)
+            if await self._datepicker_trigger_visible(page):
+                return
+        trigger = _visible_datepicker(page)
         try:
-            if await expand.count() and (await expand.get_attribute("aria-expanded")) == "true":
-                return True
-            trigger = page.locator("#datepicker-trigger").first
+            await trigger.wait_for(state="visible", timeout=8_000)
+        except Exception as exc:
+            raise UploadStepError("schedule", "Schedule section did not show the date field") from exc
+
+    async def _datepicker_trigger_visible(self, page) -> bool:
+        try:
+            trigger = _visible_datepicker(page)
             return bool(await trigger.count()) and await trigger.is_visible()
         except Exception:
             return False
 
     async def _pick_schedule_date(self, page, publish_at: datetime) -> None:
-        await page.locator("#datepicker-trigger").first.click()
-        picker = page.locator("ytcp-date-picker").first
+        trigger = _visible_datepicker(page)
+        await trigger.wait_for(state="visible", timeout=8_000)
+        await _click_locator(trigger)
+        picker = page.locator("ytcp-date-picker").locator("visible=true").first
         await picker.wait_for(state="visible", timeout=8_000)
+        if await _fill_date_input(picker, publish_at):
+            return
         now = datetime.now(publish_at.tzinfo)
         if (publish_at.year, publish_at.month) != (now.year, now.month):
-            forward = picker.locator("#navigate-forward").first
+            forward = picker.locator("#navigate-forward").locator("visible=true").first
             if await forward.count():
                 await forward.click()
         day = str(publish_at.day)
-        cells = picker.locator(".day, button, tp-yt-paper-button")
+        cells = picker.locator(".day, button, tp-yt-paper-button").locator("visible=true")
         count = await cells.count()
         for index in range(count):
             cell = cells.nth(index)
             text = " ".join((await cell.inner_text()).split())
-            if text == day and await cell.is_visible():
+            if text == day:
                 await cell.click()
                 return
         raise UploadStepError("schedule", f"Could not select {publish_at.date()} on the YouTube calendar")
 
     async def _pick_schedule_time(self, page, publish_at: datetime) -> None:
-        await page.locator("#time-of-day-trigger").first.click()
         typed = publish_at.strftime("%H:%M")
-        field = page.locator("ytcp-time-of-day-picker input, #time-of-day-trigger input").first
+        field = page.locator("#time-of-day-container input").locator("visible=true").first
+        if not await field.count():
+            field = page.locator("#second-container ytcp-time-of-day-picker input, #second-container #time-of-day-trigger input").locator("visible=true").first
         if await field.count():
             await field.click()
             await field.fill(typed)
             await field.press("Enter")
             return
-        option = page.locator("tp-yt-paper-item").filter(has_text=re.compile(rf"^{re.escape(typed)}$")).first
+        opener = page.locator("#second-container #time-of-day-trigger").locator("visible=true").first
+        if await opener.count():
+            await _click_locator(opener)
+            opened = page.locator("ytcp-time-of-day-picker input").locator("visible=true").first
+            if await opened.count():
+                await opened.fill(typed)
+                await opened.press("Enter")
+                return
+        option = page.locator("tp-yt-paper-item").locator("visible=true").filter(
+            has_text=re.compile(rf"^{re.escape(typed)}$")
+        ).first
         if await option.count():
             await option.click()
             return
@@ -542,6 +560,7 @@ class YouTubeShortsUploader(BaseUploader):
         selectors = (
             "ytcp-confirmation-dialog #confirm-button",
             "tp-yt-paper-dialog #confirm-button",
+            "#confirm-button",
         )
         for selector in selectors:
             button = page.locator(selector).first
@@ -800,6 +819,62 @@ def _local_storage_script(origins: list) -> str:
         "}"
         "})();"
     )
+
+
+def _visible_datepicker(page):
+    return page.locator("#second-container #datepicker-trigger, #datepicker-trigger").locator("visible=true").first
+
+
+async def _click_locator(locator) -> bool:
+    try:
+        await locator.scroll_into_view_if_needed(timeout=3_000)
+    except Exception:
+        pass
+    try:
+        await locator.click(timeout=5_000)
+        return True
+    except Exception:
+        try:
+            await locator.click(timeout=5_000, force=True)
+            return True
+        except Exception:
+            return False
+
+
+async def _fill_date_input(picker, publish_at: datetime) -> bool:
+    field = picker.locator("input").locator("visible=true").first
+    try:
+        if not await field.count():
+            return False
+        placeholder = await field.get_attribute("placeholder") or ""
+        current = ""
+        try:
+            current = await field.input_value()
+        except Exception:
+            current = ""
+        text = _format_studio_date(publish_at, f"{placeholder} {current}")
+        await field.click()
+        await field.fill(text)
+        await field.press("Enter")
+        return True
+    except Exception:
+        return False
+
+
+_ID_MONTHS = ("Jan", "Feb", "Mar", "Apr", "Mei", "Jun", "Jul", "Agu", "Sep", "Okt", "Nov", "Des")
+_EN_MONTHS = ("Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec")
+
+
+def _format_studio_date(moment: datetime, sample: str) -> str:
+    """Match Studio's own date text, defaulting to Indonesian like '14 Des 2026'."""
+    token = ""
+    found = re.search(r"[A-Za-z]{3,}", sample or "")
+    if found:
+        token = found.group(0)[:3].lower()
+    english = token in {"may", "aug", "oct", "dec"} or "," in (sample or "")
+    if english:
+        return f"{_EN_MONTHS[moment.month - 1]} {moment.day}, {moment.year}"
+    return f"{moment.day} {_ID_MONTHS[moment.month - 1]} {moment.year}"
 
 
 async def _is_checked(radio) -> bool:
