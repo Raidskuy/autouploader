@@ -5,6 +5,8 @@ from __future__ import annotations
 import json
 import os
 import re
+import urllib.error
+import urllib.request
 from pathlib import Path
 from typing import Any
 
@@ -115,20 +117,198 @@ CHANNEL_HASHTAGS = {
 }
 
 
-def channel_language(channel_id: str) -> str:
-    cid = (channel_id or "").strip().lower()
-    if cid in EN_CHANNELS:
+def channel_language(channel) -> str:
+    """English for Global channels, Ichikiwier Mind, and an explicit language of en."""
+    if isinstance(channel, str):
+        channel_id = channel.strip().lower()
+        language = ""
+    else:
+        channel_id = str(getattr(channel, "id", "") or "").strip().lower()
+        language = str(getattr(channel, "language", "") or "").strip().lower()
+    if language == "en" or channel_id.endswith("_global") or channel_id == "ichikiwier_mind":
         return "en"
-    if cid in ID_CHANNELS:
-        return "id"
+    if channel_id in EN_CHANNELS:
+        return "en"
     return "id"
+
+
+_ID_STOPWORDS = frozenset({
+    "yang", "dengan", "untuk", "ini", "dan", "dari", "pada", "antara",
+    "cara", "kenapa", "ternyata", "adalah", "tidak", "bisa",
+})
+_CTA = {
+    "en": "Watch the full video on YouTube.",
+    "id": "Tonton video lengkapnya di YouTube.",
+}
+_CTA_RE = re.compile(
+    r"(?:Watch the full video on YouTube\.|Tonton video lengkapnya di YouTube\.|Lihat video lengkapnya di YouTube\.)",
+    re.IGNORECASE,
+)
+_URL_RE = re.compile(r"https?://\S+|www\.\S+", re.IGNORECASE)
+_HASHTAG_RE = re.compile(r"#\S+")
+_WORD_RE = re.compile(r"[A-Za-zÀ-ÿ]+")
+
+
+def _prose_words(description: str) -> list[str]:
+    text = _URL_RE.sub(" ", description or "")
+    text = _HASHTAG_RE.sub(" ", text)
+    return [word.lower() for word in _WORD_RE.findall(text)]
+
+
+def _indonesian_hits(description: str) -> int:
+    return sum(1 for word in _prose_words(description) if word in _ID_STOPWORDS)
+
+
+def _needs_rewrite(description: str, language: str) -> bool:
+    words = _prose_words(description)
+    hits = sum(1 for word in words if word in _ID_STOPWORDS)
+    if language == "en":
+        return hits >= 2
+    return len(words) >= 4 and hits == 0
+
+
+def _swap_cta(text: str, language: str) -> str:
+    wanted = _CTA["en"] if language == "en" else _CTA["id"]
+    if _CTA_RE.search(text):
+        return _CTA_RE.sub(wanted, text)
+    return text
+
+
+def _ensure_cta(text: str, language: str) -> str:
+    swapped = _swap_cta(text, language)
+    if _CTA_RE.search(swapped):
+        return swapped
+    wanted = _CTA["en"] if language == "en" else _CTA["id"]
+    lines = swapped.split("\n")
+    hash_lines: list[str] = []
+    while lines and lines[-1].strip() and all(part.startswith("#") for part in lines[-1].split()):
+        hash_lines.insert(0, lines.pop())
+        while lines and not lines[-1].strip():
+            lines.pop()
+    body = "\n".join(lines).strip()
+    parts = [part for part in (body, wanted, "\n".join(hash_lines).strip()) if part]
+    return "\n\n".join(parts)
+
+
+def _strip_indonesian(text: str) -> str:
+    kept: list[str] = []
+    for block in re.split(r"\n+", text):
+        block = block.strip()
+        if not block:
+            continue
+        sentences = re.split(r"(?<=[.!?])\s+", block)
+        clean = [
+            sentence.strip()
+            for sentence in sentences
+            if sentence.strip() and _indonesian_hits(sentence) == 0
+        ]
+        if clean:
+            kept.append(" ".join(clean))
+    return "\n\n".join(kept).strip()
+
+
+def _api_key(*names: str) -> str:
+    for name in names:
+        value = os.getenv(name, "").strip()
+        if value and value.lower() not in {"key_groq", "changeme"}:
+            return value
+    return ""
+
+
+def _post_json(url: str, payload: dict[str, Any], headers: dict[str, str]) -> dict[str, Any] | None:
+    body = json.dumps(payload).encode("utf-8")
+    request = urllib.request.Request(url, data=body, headers=headers, method="POST")
+    try:
+        with urllib.request.urlopen(request, timeout=20) as response:
+            raw = response.read().decode("utf-8", errors="replace")
+    except (OSError, urllib.error.URLError, TimeoutError):
+        return None
+    try:
+        parsed = json.loads(raw)
+    except json.JSONDecodeError:
+        return None
+    return parsed if isinstance(parsed, dict) else None
+
+
+def _clean_translation(text: str) -> str:
+    cleaned = (text or "").strip().strip("`").strip()
+    if cleaned.startswith('"') and cleaned.endswith('"'):
+        cleaned = cleaned[1:-1].strip()
+    return cleaned[:5000]
+
+
+def _translate_description(text: str, language: str) -> str | None:
+    target = "English" if language == "en" else "Bahasa Indonesia"
+    prompt = (
+        f"Translate this YouTube Shorts description into {target}. "
+        "Keep hashtags, @mentions, and URLs unchanged. "
+        "Return only the translated description.\n\n"
+        f"{text[:4000]}"
+    )
+    groq_key = _api_key("GROQ_API_KEY", "KLIPKU_GROQ_API_KEY")
+    if groq_key:
+        parsed = _post_json(
+            "https://api.groq.com/openai/v1/chat/completions",
+            {
+                "model": "llama-3.3-70b-versatile",
+                "temperature": 0.2,
+                "messages": [{"role": "user", "content": prompt}],
+            },
+            {"Authorization": f"Bearer {groq_key}", "Content-Type": "application/json"},
+        )
+        if parsed:
+            try:
+                content = parsed["choices"][0]["message"]["content"]
+            except (KeyError, IndexError, TypeError):
+                content = ""
+            cleaned = _clean_translation(str(content))
+            if cleaned:
+                return cleaned
+    gemini_key = _api_key("GEMINI_API_KEY", "KLIPKU_GEMINI_API_KEY")
+    if gemini_key:
+        parsed = _post_json(
+            "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.0-flash:generateContent"
+            f"?key={gemini_key}",
+            {"contents": [{"parts": [{"text": prompt}]}]},
+            {"Content-Type": "application/json"},
+        )
+        if parsed:
+            try:
+                content = parsed["candidates"][0]["content"]["parts"][0]["text"]
+            except (KeyError, IndexError, TypeError):
+                content = ""
+            cleaned = _clean_translation(str(content))
+            if cleaned:
+                return cleaned
+    return None
+
+
+def align_description(description: str, title: str, channel: ChannelConfig, tags: list[str]) -> str:
+    """Keep a description, or replace it when its language does not match the channel."""
+    language = channel_language(channel)
+    text = (description or "").strip()
+    if not text:
+        return generated_description(title, channel, tags)
+    if not _needs_rewrite(text, language):
+        return _swap_cta(text, language)[:5000]
+    translated = _translate_description(text, language)
+    if translated and not _needs_rewrite(translated, language):
+        logger.info("Translated description to {} for {}", language, getattr(channel, "id", channel))
+        return _ensure_cta(translated, language)[:5000]
+    if language == "en":
+        stripped = _strip_indonesian(text)
+        if stripped and len(_prose_words(stripped)) >= 4 and not _needs_rewrite(stripped, "en"):
+            logger.info("Removed Indonesian sentences from description for {}", getattr(channel, "id", channel))
+            return _ensure_cta(stripped, "en")[:5000]
+    logger.info("Replaced description with {} fallback for {}", language, getattr(channel, "id", channel))
+    return generated_description(title, channel, tags)
 
 
 def default_hashtags(channel: ChannelConfig) -> list[str]:
     configured = [str(tag).strip().lstrip("#") for tag in (channel.default_tags or []) if str(tag).strip()]
     if configured and configured != ["shorts"]:
         return configured[:30]
-    language = channel_language(channel.id)
+    language = channel_language(channel)
     tags = CHANNEL_HASHTAGS.get(channel.id)
     if tags:
         return list(tags)
@@ -139,9 +319,9 @@ def default_hashtags(channel: ChannelConfig) -> list[str]:
 
 def generated_description(title: str, channel: ChannelConfig, tags: list[str]) -> str:
     """CTA and hashtags follow the channel. Used only when a clip has no description yet."""
-    language = channel_language(channel.id)
+    language = channel_language(channel)
     hook = (title or "").strip() or ("Short" if language == "en" else "Video singkat")
-    cta = "Watch the full video on YouTube." if language == "en" else "Lihat video lengkapnya di YouTube."
+    cta = _CTA["en"] if language == "en" else _CTA["id"]
     hashes = " ".join(f"#{tag.lstrip('#')}" for tag in tags if str(tag).strip())
     parts = [hook, cta]
     if hashes:
@@ -164,9 +344,12 @@ def coerce_metadata(raw: dict[str, Any] | None, *, filename: str, channel: Chann
                 clean_tags.append(item)
     if not clean_tags or [item.lower() for item in clean_tags] == ["shorts"]:
         clean_tags = default_hashtags(channel)
-    description = str(source.get("description") or "").strip()
-    if not description:
-        description = generated_description(title, channel, clean_tags)
+    description = align_description(
+        str(source.get("description") or "").strip(),
+        title,
+        channel,
+        clean_tags,
+    )
     return {
         "title": title[:100],
         "description": description[:5000],

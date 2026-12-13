@@ -99,6 +99,7 @@ class ChannelConfig:
     default_privacy: str = "public"
     default_tags: list[str] = field(default_factory=list)
     gdrive_folder: str = ""
+    language: str = ""
 
     def normalized(self) -> ChannelConfig:
         times: list[str] = []
@@ -126,6 +127,9 @@ class ChannelConfig:
         platform = self.platform.strip()
         if not re.fullmatch(r"[a-z0-9_]{1,40}", platform):
             raise ValueError(f"Invalid platform for {self.id}: {self.platform}")
+        language = (self.language or "").strip().lower()
+        if language not in {"", "en", "id"}:
+            raise ValueError(f"Invalid language for {self.id}: {self.language}")
         return ChannelConfig(
             id=self.id,
             name=name[:80],
@@ -136,6 +140,7 @@ class ChannelConfig:
             default_privacy=privacy,
             default_tags=tags[:30],
             gdrive_folder=folder,
+            language=language,
         )
 
 

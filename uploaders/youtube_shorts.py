@@ -19,8 +19,8 @@ from core.config import ChannelConfig, Settings, get_settings, is_inside
 from core.database import parse_tags
 from core.queue_scanner import (
     _clean_stem,
+    align_description,
     coerce_metadata,
-    generated_description,
     read_sidecar,
 )
 from uploaders.base import (
@@ -187,9 +187,7 @@ class YouTubeShortsUploader(BaseUploader):
             _clean_stem(str(video.get("title") or merged["title"] or path.name)) or merged["title"]
         )[:100]
         description = str(video.get("description") or merged["description"] or "").strip()
-        if not description:
-            description = generated_description(merged["title"], channel, merged["tags"])
-        merged["description"] = description[:5000]
+        merged["description"] = align_description(description, merged["title"], channel, merged["tags"])
         merged["privacy"] = video.get("privacy") or merged["privacy"]
         tags = parse_tags(video.get("tags_json"))
         bare = [item.lstrip("#").strip() for item in tags if item.strip()]
