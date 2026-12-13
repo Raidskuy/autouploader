@@ -541,22 +541,20 @@ class YouTubeShortsUploader(BaseUploader):
             if text == day:
                 await cell.click()
                 await page.keyboard.press("Enter")
+                await _close_datepicker_backdrop(page)
                 return
+        await _close_datepicker_backdrop(page)
         raise UploadStepError("schedule", f"Could not select {publish_at.date()} on the YouTube calendar")
 
     async def _pick_schedule_time(self, page, publish_at: datetime) -> None:
-        field = page.locator("#time-of-day-container input").locator("visible=true").first
+        await _close_datepicker_backdrop(page)
+        field = page.locator(
+            "#second-container #time-of-day-container input, #time-of-day-container input"
+        ).locator("visible=true").first
         if not await _has_locator(field):
             field = page.locator(
                 "#second-container ytcp-time-of-day-picker input, #second-container #time-of-day-trigger input"
             ).locator("visible=true").first
-        if not await _has_locator(field):
-            opener = page.locator("#second-container #time-of-day-trigger").locator("visible=true").first
-            if await _has_locator(opener):
-                await _click_locator(opener)
-                field = page.locator(
-                    "ytcp-time-of-day-picker input, #time-of-day-container input"
-                ).locator("visible=true").first
         if not await _has_locator(field):
             raise UploadStepError("schedule", "Could not find the YouTube publish time field")
         await _commit_schedule_time(page, field, publish_at)
@@ -919,29 +917,54 @@ async def _fill_date_field(page, field, publish_at: datetime) -> None:
     await field.click()
     await field.fill(text)
     await field.press("Enter")
-    dropdown = page.locator("ytcp-date-picker tp-yt-iron-dropdown, tp-yt-iron-dropdown").locator("visible=true").first
+    await _close_datepicker_backdrop(page)
+
+
+async def _close_datepicker_backdrop(page) -> None:
+    """Close the date dropdown backdrop without dismissing the upload dialog."""
+    backdrops = page.locator("tp-yt-iron-overlay-backdrop.opened")
+    date_open = page.locator("ytcp-date-picker tp-yt-iron-dropdown").locator("visible=true").first
     try:
-        if await dropdown.count() and await dropdown.is_visible():
-            await field.press("Escape")
+        count = await backdrops.count()
+        picker_open = bool(await date_open.count()) and await date_open.is_visible()
+        if count < 1 or (count == 1 and not picker_open):
+            return
+        await page.keyboard.press("Escape")
+        await backdrops.last.wait_for(state="hidden", timeout=3_000)
     except Exception:
-        return
+        logger.info("Datepicker backdrop was still open after Escape")
 
 
 async def _commit_schedule_time(page, field, publish_at: datetime) -> None:
-    """Type or pick the time using the separator Studio is already showing."""
-    await field.click()
-    await page.wait_for_timeout(400)
+    """Type the time from the keyboard so paper-item rows cannot block the click."""
+    await _close_datepicker_backdrop(page)
+    try:
+        await field.click(force=True, timeout=5_000)
+    except Exception:
+        await field.focus()
     sample = await _time_format_sample(page, field)
     formatted = _format_studio_time(publish_at, sample)
-    if not await _click_matching_time(page, publish_at):
-        await field.click()
-        await field.fill("")
-        await field.fill(formatted)
-        await field.press("Enter")
+    modifier = "Meta" if platform.system() == "Darwin" else "Control"
+    await page.keyboard.press(f"{modifier}+A")
+    await page.keyboard.press("Backspace")
+    await page.keyboard.type(formatted, delay=30)
+    await page.keyboard.press("Enter")
+    menu = page.locator(
+        "ytcp-time-of-day-picker tp-yt-paper-item, ytcp-time-of-day-picker tp-yt-iron-dropdown"
+    ).locator("visible=true").first
     try:
-        await field.press("Tab")
+        if await menu.count() and await menu.is_visible():
+            await page.keyboard.press("Escape")
     except Exception:
         pass
+    current = ""
+    try:
+        current = await field.input_value()
+    except Exception:
+        current = ""
+    expected = publish_at.hour * 60 + publish_at.minute
+    if _clock_minutes(current) != expected:
+        raise UploadStepError("schedule", f"Time field shows {current!r} instead of {formatted}")
 
 
 async def _time_format_sample(page, field) -> str:
@@ -973,29 +996,6 @@ async def _time_format_sample(page, field) -> str:
         except Exception:
             continue
     return " ".join(chunks)
-
-
-async def _click_matching_time(page, publish_at: datetime) -> bool:
-    target = publish_at.hour * 60 + publish_at.minute
-    options = page.locator(
-        "#time-of-day-container tp-yt-paper-item:visible, "
-        "ytcp-time-of-day-picker tp-yt-paper-item:visible, "
-        "tp-yt-paper-listbox:visible tp-yt-paper-item"
-    ).locator("visible=true")
-    try:
-        count = await options.count()
-    except Exception:
-        return False
-    for index in range(min(count, 48)):
-        option = options.nth(index)
-        try:
-            text = " ".join((await option.inner_text()).split())
-        except Exception:
-            continue
-        if _clock_minutes(text) == target:
-            await option.click()
-            return True
-    return False
 
 
 async def _wait_done_enabled(page, timeout_ms: int) -> bool:
