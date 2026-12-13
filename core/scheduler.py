@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import asyncio
+import os
+import time
 from datetime import datetime, timedelta
 from zoneinfo import ZoneInfo
 from pathlib import Path
@@ -60,6 +62,14 @@ def day_bounds(moment: datetime) -> tuple[str, str]:
 PREP_MINUTES = 60
 
 
+def _upload_cooldown_seconds() -> int:
+    raw = os.getenv("UPLOAD_COOLDOWN_SECONDS", "60").strip()
+    try:
+        return max(0, int(raw))
+    except ValueError:
+        return 60
+
+
 def slot_minutes(slot: str) -> int:
     hour, minute = slot.split(":")
     return int(hour) * 60 + int(minute)
@@ -105,7 +115,7 @@ def _slot_state(now: datetime, publish: datetime, assigned: dict | None, active:
         return "siap_tayang" if now < publish else "selesai"
     if status == "blocked":
         return "diblokir"
-    if status == "uploading" or (active.get("channel_id") == channel_id and active.get("publish_at") == stamp):
+    if active.get("channel_id") == channel_id and active.get("publish_at") == stamp:
         return "sedang_upload"
     if now >= publish:
         return "lewat"
@@ -133,7 +143,10 @@ class UploaderScheduler:
         self.worker_detail = ""
         self.last_error = ""
         self.blocked_channels: set[str] = set()
+        self.blocked_at: dict[str, float] = {}
         self.consecutive_failures: dict[str, int] = {}
+        self._queued_video_ids: set[int] = set()
+        self._cooldown_until = 0.0
         self.skipped_slots: set[tuple[str, str]] = set()
         self._skipped_slot_seen: dict[tuple[str, str], datetime] = {}
         self.limit_notices: list[dict] = []
@@ -266,10 +279,12 @@ class UploaderScheduler:
             raise VideoBusy("This channel is not configured in channels.json")
         if channel.platform != "youtube_shorts":
             raise VideoBusy(f"No uploader is configured for platform {channel.platform}")
-        if not self.db.mark_uploading(video_id):
+        if video_id in self._queued_video_ids:
             raise VideoBusy("This video is already being uploaded")
         self.blocked_channels.discard(video["channel_id"])
+        self.blocked_at.pop(video["channel_id"], None)
         self.consecutive_failures[video["channel_id"]] = 0
+        self._clear_channel_notices(video["channel_id"])
         self._enqueue(
             {
                 "type": "upload",
@@ -319,6 +334,13 @@ class UploaderScheduler:
                     self.worker_status = "idle"
                     self.worker_detail = ""
                     self.active_video = None
+                    if job.get("type") == "upload":
+                        cooldown = _upload_cooldown_seconds()
+                        if cooldown:
+                            self._cooldown_until = time.monotonic() + cooldown
+                            logger.info("Waiting {}s before the next scheduled upload", cooldown)
+                            await asyncio.sleep(cooldown)
+                            self._cooldown_until = 0.0
                     try:
                         self._enqueue_due_if_idle()
                     except Exception:
@@ -339,8 +361,14 @@ class UploaderScheduler:
                 await self.archiver.archive_video(video_id)
 
     async def _upload_and_archive(self, video_id: int) -> None:
+        try:
+            await self._upload_and_archive_locked(video_id)
+        finally:
+            self._queued_video_ids.discard(video_id)
+
+    async def _upload_and_archive_locked(self, video_id: int) -> None:
         video = self.db.get_video(video_id)
-        if video is None or video["status"] != "uploading":
+        if video is None or video["status"] not in {"queued", "uploading"}:
             return
         channel = self.settings.channel_by_id(video["channel_id"])
         if channel is None or channel.id != video["channel_id"]:
@@ -362,8 +390,14 @@ class UploaderScheduler:
             )
             return
         profile = self.settings.profiles_dir / channel.id
-        self.worker_status = "uploading"
         label = channel_label(channel.id, channel.name)
+        if channel.platform != "youtube_shorts":
+            self._fail(video, channel.id, f"Unsupported platform {channel.platform}", session=False)
+            return
+        if not self.db.mark_uploading(video_id):
+            logger.warning("Upload for video {} was no longer waiting in stock", video_id)
+            return
+        self.worker_status = "uploading"
         self.worker_detail = f"{label} · {video['filename']}"
         self.active_video = {
             "channel_id": channel.id,
@@ -372,9 +406,6 @@ class UploaderScheduler:
             "publish_at": video.get("publish_at") or "",
             "phase": "uploading",
         }
-        if channel.platform != "youtube_shorts":
-            self._fail(video, channel.id, f"Unsupported platform {channel.platform}", session=False)
-            return
         try:
             url = await self.uploader.upload(video, channel, profile)
         except DailyLimitReachedError:
@@ -409,6 +440,7 @@ class UploaderScheduler:
             return
         self.consecutive_failures[channel.id] = 0
         self.blocked_channels.discard(channel.id)
+        self.blocked_at.pop(channel.id, None)
         self._clear_channel_notices(channel.id)
         self.last_error = ""
         self.worker_status = "archiving"
@@ -439,7 +471,7 @@ class UploaderScheduler:
     def _return_expired_session(self, video: dict, channel, label: str, message: str) -> None:
         """Keep the file in stock and pause the channel until its Studio session is refreshed."""
         self.db.requeue_video_on_limit(video["id"])
-        self.blocked_channels.add(channel.id)
+        self._block_channel(channel.id)
         notice = (
             f"Sesi YouTube habis untuk channel {label} — klip dikembalikan ke stock. "
             "Login ulang profil channel ini."
@@ -509,7 +541,7 @@ class UploaderScheduler:
         count = self.consecutive_failures.get(channel_id, 0) + 1
         self.consecutive_failures[channel_id] = count
         if session or count >= 3:
-            self.blocked_channels.add(channel_id)
+            self._block_channel(channel_id)
             logger.error(
                 "Paused scheduled uploads for {} after {} failure(s). {}",
                 channel_id,
@@ -531,13 +563,15 @@ class UploaderScheduler:
             return
         if self.active_jobs > 0 or self.upload_lock.locked():
             return
+        if time.monotonic() < self._cooldown_until:
+            return
         found = self._find_due()
         if found is None:
             return
         video, channel, publish_at = found
-        self.db.set_publish_at(video["id"], publish_at)
-        if not self.db.mark_uploading(video["id"]):
+        if video["id"] in self._queued_video_ids:
             return
+        self.db.set_publish_at(video["id"], publish_at)
         self._enqueue(
             {
                 "type": "upload",
@@ -555,6 +589,7 @@ class UploaderScheduler:
         for channel in self.settings.load_channels():
             if not channel.enabled or channel.platform != "youtube_shorts":
                 continue
+            self._check_profile_refreshed(channel.id)
             if channel.id in self.blocked_channels:
                 logger.debug("Skipping {}: scheduled uploads are paused", channel.id)
                 continue
@@ -572,6 +607,8 @@ class UploaderScheduler:
                     logger.debug("Skipping {} at {}: daily upload limit already reached", channel.id, publish)
                     continue
                 if self.db.video_for_publish(channel.id, publish) is not None:
+                    continue
+                if self.db.queued_for_slot(channel.id, publish):
                     continue
                 video = self.db.next_diverse_queued(
                     channel.id,
@@ -632,7 +669,51 @@ class UploaderScheduler:
         rows.sort(key=lambda item: item["publish_at"])
         return rows
 
+    def _block_channel(self, channel_id: str) -> None:
+        self.blocked_channels.add(channel_id)
+        self.blocked_at[channel_id] = time.time()
+
+    def _check_profile_refreshed(self, channel_id: str) -> bool:
+        if channel_id not in self.blocked_channels:
+            return False
+        path = self.settings.profiles_dir / channel_id / "storage_state.json"
+        try:
+            refreshed = path.stat().st_mtime > self.blocked_at.get(channel_id, 0)
+        except OSError:
+            return False
+        if not refreshed:
+            return False
+        self._clear_pause(channel_id)
+        logger.info("Detected refreshed storage_state.json for {} — resuming scheduled uploads", channel_id)
+        return True
+
+    def refresh_blocked_profiles(self) -> None:
+        resumed = False
+        for channel_id in list(self.blocked_channels):
+            if self._check_profile_refreshed(channel_id):
+                resumed = True
+        if resumed:
+            self.notify_queue()
+
+    def unpause_channel(self, channel_id: str) -> None:
+        self._clear_pause(channel_id)
+        logger.info("Resumed scheduled uploads for {}", channel_id)
+        self.notify_queue()
+
+    def _clear_pause(self, channel_id: str) -> None:
+        self.blocked_channels.discard(channel_id)
+        self.blocked_at.pop(channel_id, None)
+        self.consecutive_failures[channel_id] = 0
+        self._clear_channel_notices(channel_id)
+        if not self.blocked_channels:
+            self.last_error = ""
+
     def _enqueue(self, job: dict) -> None:
+        if job.get("type") == "upload":
+            video_id = int(job["video_id"])
+            if video_id in self._queued_video_ids:
+                raise VideoBusy("This video is already being uploaded")
+            self._queued_video_ids.add(video_id)
         self.active_jobs += 1
         if job["type"] == "upload":
             self.worker_status = "uploading"

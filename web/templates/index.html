@@ -90,11 +90,17 @@
         </div>
       </template>
     </div>
-    <div x-show="summary && summary.last_error" x-cloak class="mt-4 rounded-2xl border border-amber-500/40 bg-amber-500/10 px-4 py-3 text-sm text-amber-100">
+    <div x-show="summary && (summary.last_error || (summary.blocked_channels && summary.blocked_channels.length))" x-cloak class="mt-4 rounded-2xl border border-amber-500/40 bg-amber-500/10 px-4 py-3 text-sm text-amber-100">
       <p class="font-medium">Needs attention</p>
-      <p class="mt-1" x-text="summary.last_error"></p>
-      <p class="mt-1 text-amber-200/80" x-show="summary.blocked_channels && summary.blocked_channels.length"
-         x-text="'Scheduled uploads paused for ' + summary.blocked_channels.join(', ') + '. Use Retry after refreshing the browser profile.'"></p>
+      <p class="mt-1" x-show="summary.last_error" x-text="summary.last_error"></p>
+      <p class="mt-1 text-amber-200/80" x-show="summary.blocked_channels && summary.blocked_channels.length">Scheduled uploads are paused. Salin storage_state.json yang baru, atau lanjutkan jadwal dari sini.</p>
+      <div class="mt-3 flex flex-wrap gap-2" x-show="summary.blocked_channels && summary.blocked_channels.length">
+        <template x-for="channelId in summary.blocked_channels" :key="'resume-' + channelId">
+          <button type="button" @click="resumeChannel(channelId)"
+            class="rounded-full bg-amber-300 px-3 py-1 text-xs font-semibold text-zinc-950 hover:bg-amber-200"
+            x-text="'Lanjutkan Jadwal · ' + channelLabel(channelId)"></button>
+        </template>
+      </div>
     </div>
 
     <section class="mt-6 grid gap-3 sm:grid-cols-2 xl:grid-cols-4">
@@ -910,6 +916,22 @@
         async dismissLimit(id) {
           await fetch('/api/notices/' + encodeURIComponent(id) + '/dismiss', { method: 'POST' });
           await this.refreshSummary();
+        },
+        channelLabel(id) {
+          const channels = (this.summary && this.summary.channels) || [];
+          const found = channels.find((item) => item.id === id);
+          return found ? (found.label || found.name || id) : id;
+        },
+        async resumeChannel(id) {
+          this.error = '';
+          try {
+            const res = await fetch('/api/channels/' + encodeURIComponent(id) + '/unpause', { method: 'POST' });
+            if (!res.ok) throw new Error(await readError(res));
+            this.notice = 'Jadwal dilanjutkan.';
+            await this.refreshSummary();
+          } catch (err) {
+            this.error = err.message || 'Gagal melanjutkan jadwal';
+          }
         },
         progressLabel(state) {
           const labels = {

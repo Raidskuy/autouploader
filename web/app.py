@@ -495,6 +495,13 @@ def create_app() -> FastAPI:
     async def get_channels(request: Request) -> dict:
         return {"channels": _channel_payloads(request)}
 
+    @app.post("/api/channels/{channel_id}/unpause")
+    async def unpause_channel(channel_id: str, request: Request) -> dict:
+        if not CHANNEL_ID_RE.fullmatch(channel_id):
+            raise HTTPException(400, "Invalid channel id")
+        request.app.state.scheduler.unpause_channel(channel_id)
+        return {"ok": True, "channel_id": channel_id}
+
     @app.post("/api/channels")
     async def save_channels(payload: ChannelsPayload, request: Request) -> dict:
         settings: Settings = request.app.state.settings
@@ -549,6 +556,7 @@ def _summary(request: Request) -> dict:
     settings: Settings = request.app.state.settings
     db: Database = request.app.state.db
     scheduler: UploaderScheduler = request.app.state.scheduler
+    scheduler.refresh_blocked_profiles()
     status = scheduler.scanner.guard.status()
     start, end = day_bounds(settings.now())
     counts = db.counts_by_status()

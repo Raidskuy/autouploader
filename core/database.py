@@ -215,7 +215,9 @@ class Database:
                 """
                 UPDATE videos
                 SET status='queued',
-                    error_message='Upload interrupted by process restart'
+                    publish_at=NULL,
+                    slot_claim=NULL,
+                    error_message=NULL
                 WHERE status='uploading'
                 """
             )
@@ -504,7 +506,7 @@ class Database:
                 """
                 UPDATE videos
                 SET status='uploading', error_message=NULL, updated_at=?
-                WHERE id=? AND status IN ('queued', 'failed')
+                WHERE id=? AND status IN ('queued', 'failed', 'uploading')
                 """,
                 (_stamp(), video_id),
             )
@@ -625,6 +627,18 @@ class Database:
                 (publish_at, video_id),
             )
             self.conn.commit()
+
+    def queued_for_slot(self, channel_id: str, publish_at: str) -> bool:
+        with self._lock:
+            row = self.conn.execute(
+                """
+                SELECT id FROM videos
+                WHERE channel_id=? AND publish_at=? AND status='queued'
+                LIMIT 1
+                """,
+                (channel_id, publish_at),
+            ).fetchone()
+            return row is not None
 
     def video_for_publish(self, channel_id: str, publish_at: str) -> dict[str, Any] | None:
         with self._lock:

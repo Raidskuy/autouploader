@@ -218,19 +218,26 @@ class YouTubeShortsUploader(BaseUploader):
         return merged
 
     async def _raise_if_login(self, page, channel: ChannelConfig) -> None:
-        if not _looks_like_login(page):
+        """Wait out Google's passive SSO redirect. Pause only for a real sign-in screen."""
+        if _on_studio(page) and not _looks_like_login(page):
             return
-        logger.info("Studio is still redirecting for {}; waiting before treating the session as expired", channel.id)
-        for _ in range(6):
-            await page.wait_for_timeout(1000)
-            if not _looks_like_login(page):
-                logger.info("Studio redirect finished for {}", channel.id)
+        logger.info("Waiting for Studio to finish signing in for {}", channel.id)
+        deadline = time.monotonic() + 25
+        while time.monotonic() < deadline:
+            if _on_studio(page) and not _looks_like_login(page):
+                logger.info("Studio session is ready for {}", channel.id)
                 return
-        raise SessionExpiredError(
-            f"YouTube session expired for channel {channel.id}. "
-            f"On Windows run `python scripts/login_profile.py --channel {channel.id}`, "
-            f"then copy profiles/{channel.id}, including storage_state.json, to the Pi. "
-            f"The scheduler will keep running."
+            if await _interactive_login_visible(page):
+                raise _session_expired(channel)
+            await page.wait_for_timeout(1000)
+        if _on_studio(page) and not _looks_like_login(page):
+            logger.info("Studio session is ready for {}", channel.id)
+            return
+        if await _interactive_login_visible(page) or _looks_like_login(page):
+            raise _session_expired(channel)
+        raise UploadStepError(
+            "open-studio",
+            f"YouTube Studio did not finish loading for {channel.id}. The channel was not paused.",
         )
 
     async def _open_studio_page(self, page, upload_url: str) -> None:
@@ -1301,10 +1308,55 @@ async def _is_upload_main_close(button) -> bool:
         return False
 
 
+_CHALLENGE_RE = re.compile(
+    r"verify it.?s you|verifikasi|captcha|i.?m not a robot|bukan robot",
+    re.I,
+)
+_LOGIN_PROMPT = (
+    "input[type='email']",
+    "input[type='password']",
+    "#identifierId",
+    "[data-identifier]",
+    "#profileIdentifier",
+)
+
+
+def _session_expired(channel: ChannelConfig) -> SessionExpiredError:
+    return SessionExpiredError(
+        f"YouTube session expired for channel {channel.id}. "
+        f"On Windows run `python scripts/login_profile.py --channel {channel.id}`, "
+        f"then copy profiles/{channel.id}, including storage_state.json, to the Pi. "
+        f"The scheduler will keep running."
+    )
+
+
 def _looks_like_login(page) -> bool:
-    url = page.url or ""
-    host = urlparse(url).netloc
-    return host.endswith("accounts.google.com") or "ServiceLogin" in url
+    url = (page.url or "").lower()
+    parsed = urlparse(url)
+    host = parsed.netloc
+    if host.endswith("accounts.google.com") or "servicelogin" in url:
+        return True
+    return host.endswith("youtube.com") and parsed.path.startswith("/signin")
+
+
+def _on_studio(page) -> bool:
+    host = urlparse(page.url or "").netloc.lower()
+    return host == "studio.youtube.com" or host.endswith(".studio.youtube.com")
+
+
+async def _interactive_login_visible(page) -> bool:
+    for selector in _LOGIN_PROMPT:
+        try:
+            node = page.locator(selector).first
+            if await node.count() and await node.is_visible():
+                return True
+        except Exception:
+            continue
+    try:
+        challenge = page.get_by_text(_CHALLENGE_RE).first
+        return bool(await challenge.count()) and await challenge.is_visible()
+    except Exception:
+        return False
 
 
 async def _check_upload_blockers(page) -> None:
