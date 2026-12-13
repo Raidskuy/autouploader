@@ -173,6 +173,9 @@ def coerce_metadata(raw: dict[str, Any] | None, *, filename: str, channel: Chann
         "tags": clean_tags[:30],
         "privacy": privacy,
         "made_for_kids": bool(source.get("made_for_kids", False)),
+        "source_job_id": str(source.get("source_job_id") or "").strip()[:80],
+        "source_title": str(source.get("source_title") or "").strip()[:300],
+        "source_url": str(source.get("source_url") or "").strip()[:500],
     }
 
 
@@ -298,6 +301,9 @@ class QueueScanner:
         privacy: str,
         size: int,
         budget: int,
+        source_job_id: str = "",
+        source_title: str = "",
+        source_url: str = "",
     ) -> dict[str, Any]:
         """Move a finished upload into queue/<channel_id>/ and register it."""
         channel_id = channel_id.strip()
@@ -328,6 +334,9 @@ class QueueScanner:
                 "tags": tags,
                 "privacy": privacy,
                 "made_for_kids": False,
+                "source_job_id": source_job_id,
+                "source_title": source_title,
+                "source_url": source_url,
             },
             filename=filename,
             channel=channel,

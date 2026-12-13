@@ -396,6 +396,9 @@ def create_app() -> FastAPI:
                 privacy=parsed.fields.get("privacy", "public"),
                 size=parsed.written,
                 budget=budget,
+                source_job_id=parsed.fields.get("source_job_id", ""),
+                source_title=parsed.fields.get("source_title", ""),
+                source_url=parsed.fields.get("source_url", ""),
             )
             stored = Path(str(registered.pop("filepath", "")))
             if stored.is_file():
