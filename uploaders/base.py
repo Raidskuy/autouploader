@@ -15,6 +15,10 @@ class SessionExpiredError(Exception):
     """YouTube redirected to the Google login page."""
 
 
+class DailyLimitReachedError(Exception):
+    """YouTube Studio refused the upload because the channel's daily quota is full."""
+
+
 class ContentBlockedError(Exception):
     """YouTube rejected the video. Leave it in place and tell the dashboard."""
 

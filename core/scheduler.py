@@ -15,7 +15,7 @@ from core.config import Settings, channel_label, is_inside
 from core.database import Database, VideoBusy, VideoNotFound
 from core.drive_archiver import DriveArchiver
 from core.queue_scanner import QueueScanner
-from uploaders.base import ContentBlockedError, SessionExpiredError, UploadStepError
+from uploaders.base import ContentBlockedError, DailyLimitReachedError, SessionExpiredError, UploadStepError
 from uploaders.youtube_shorts import YouTubeShortsUploader
 
 
@@ -134,6 +134,10 @@ class UploaderScheduler:
         self.last_error = ""
         self.blocked_channels: set[str] = set()
         self.consecutive_failures: dict[str, int] = {}
+        self.skipped_slots: set[tuple[str, str]] = set()
+        self._skipped_slot_seen: dict[tuple[str, str], datetime] = {}
+        self.limit_notices: list[dict] = []
+        self._notice_seq = 0
         self.active_video: dict | None = None
 
     async def start(self) -> None:
@@ -315,6 +319,10 @@ class UploaderScheduler:
                     self.worker_status = "idle"
                     self.worker_detail = ""
                     self.active_video = None
+                    try:
+                        self._enqueue_due_if_idle()
+                    except Exception:
+                        logger.exception("Schedule check failed")
 
     async def _dispatch(self, job: dict) -> None:
         kind = job.get("type")
@@ -369,11 +377,14 @@ class UploaderScheduler:
             return
         try:
             url = await self.uploader.upload(video, channel, profile)
+        except DailyLimitReachedError:
+            self._skip_daily_limit(video, channel, label)
+            return
         except ContentBlockedError as exc:
             self._leave_blocked(video, str(exc))
             return
         except SessionExpiredError as exc:
-            self._fail(video, channel.id, str(exc), session=True)
+            self._return_expired_session(video, channel, label, str(exc))
             return
         except UploadStepError as exc:
             self._fail(video, channel.id, str(exc), session=False)
@@ -398,6 +409,7 @@ class UploaderScheduler:
             return
         self.consecutive_failures[channel.id] = 0
         self.blocked_channels.discard(channel.id)
+        self._clear_channel_notices(channel.id)
         self.last_error = ""
         self.worker_status = "archiving"
         try:
@@ -410,6 +422,85 @@ class UploaderScheduler:
             fresh = self.db.get_video(video_id)
             if fresh and fresh.get("error_message"):
                 self.last_error = fresh["error_message"]
+
+    def _skip_daily_limit(self, video: dict, channel, label: str) -> None:
+        """Put the clip back in stock and skip only this channel's current hour."""
+        publish_at = str(video.get("publish_at") or "")
+        self.db.requeue_video_on_limit(video["id"])
+        if publish_at:
+            self._remember_skipped_slot(channel.id, publish_at)
+        message = (
+            f"Batas upload harian penuh untuk channel {label} — "
+            "klip video dikembalikan ke stock dan jadwal jam ini dilewati."
+        )
+        self._push_notice(channel.id, label, message)
+        logger.warning(message)
+
+    def _return_expired_session(self, video: dict, channel, label: str, message: str) -> None:
+        """Keep the file in stock and pause the channel until its Studio session is refreshed."""
+        self.db.requeue_video_on_limit(video["id"])
+        self.blocked_channels.add(channel.id)
+        notice = (
+            f"Sesi YouTube habis untuk channel {label} — klip dikembalikan ke stock. "
+            "Login ulang profil channel ini."
+        )
+        self._push_notice(channel.id, label, notice)
+        self.last_error = message
+        logger.error(notice)
+
+    def _remember_skipped_slot(self, channel_id: str, publish_at: str) -> None:
+        self._prune_skipped_slots()
+        key = (str(channel_id), str(publish_at))
+        self.skipped_slots.add(key)
+        self._skipped_slot_seen[key] = self.settings.now()
+
+    def _prune_skipped_slots(self) -> None:
+        cutoff = self.settings.now() - timedelta(hours=36)
+        stale = [key for key, seen in self._skipped_slot_seen.items() if seen < cutoff]
+        for key in stale:
+            self.skipped_slots.discard(key)
+            self._skipped_slot_seen.pop(key, None)
+
+    def _push_notice(self, channel_id: str, label: str, message: str) -> None:
+        self._prune_notices()
+        self._notice_seq += 1
+        now = self.settings.now()
+        self.limit_notices.append(
+            {
+                "id": f"limit-{self._notice_seq}",
+                "channel_id": channel_id,
+                "label": label,
+                "message": message,
+                "created_at": now.isoformat(timespec="seconds"),
+                "expires_at": (now + timedelta(hours=18)).isoformat(timespec="seconds"),
+            }
+        )
+
+    def _prune_notices(self) -> None:
+        now = self.settings.now()
+        kept = []
+        for item in self.limit_notices:
+            try:
+                expires = datetime.fromisoformat(item["expires_at"])
+            except (TypeError, ValueError):
+                continue
+            if expires.tzinfo is None:
+                expires = expires.replace(tzinfo=now.tzinfo)
+            if expires > now:
+                kept.append(item)
+        self.limit_notices = kept
+
+    def _clear_channel_notices(self, channel_id: str) -> None:
+        self.limit_notices = [item for item in self.limit_notices if item["channel_id"] != channel_id]
+
+    def dismiss_notice(self, notice_id: str) -> bool:
+        before = len(self.limit_notices)
+        self.limit_notices = [item for item in self.limit_notices if item["id"] != notice_id]
+        return len(self.limit_notices) != before
+
+    def notice_payload(self) -> list[dict]:
+        self._prune_notices()
+        return list(self.limit_notices)
 
     def _fail(self, video: dict, channel_id: str, message: str, *, session: bool) -> None:
         """Record the failure and leave the queued file on disk for a retry."""
@@ -459,6 +550,7 @@ class UploaderScheduler:
 
     def _find_due(self) -> tuple[dict, object, str] | None:
         now = self.settings.now()
+        self._prune_skipped_slots()
         start, end = day_bounds(now)
         for channel in self.settings.load_channels():
             if not channel.enabled or channel.platform != "youtube_shorts":
@@ -476,6 +568,9 @@ class UploaderScheduler:
             for slot in open_slots:
                 publish_at = publish_moment(now, slot)
                 publish = publish_at.isoformat(timespec="seconds")
+                if (channel.id, publish) in self.skipped_slots:
+                    logger.debug("Skipping {} at {}: daily upload limit already reached", channel.id, publish)
+                    continue
                 if self.db.video_for_publish(channel.id, publish) is not None:
                     continue
                 video = self.db.next_diverse_queued(
@@ -495,6 +590,7 @@ class UploaderScheduler:
 
     def schedule_board(self) -> list[dict]:
         now = self.settings.now()
+        self._prune_skipped_slots()
         active = self.active_video or {}
         rows: list[dict] = []
         for channel in self.settings.load_channels():
@@ -508,7 +604,10 @@ class UploaderScheduler:
             for publish in board_occurrences(now, channel.upload_times):
                 stamp = publish.isoformat(timespec="seconds")
                 assigned = self.db.video_for_publish(channel.id, stamp)
-                state = _slot_state(now, publish, assigned, active, channel.id, stamp)
+                if (channel.id, stamp) in self.skipped_slots and assigned is None:
+                    state = "dilewati"
+                else:
+                    state = _slot_state(now, publish, assigned, active, channel.id, stamp)
                 filename = ""
                 if assigned is not None:
                     filename = assigned["filename"]

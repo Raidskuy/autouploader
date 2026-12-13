@@ -429,6 +429,11 @@ def create_app() -> FastAPI:
             if partial.exists():
                 partial.unlink()
 
+    @app.post("/api/notices/{notice_id}/dismiss")
+    async def dismiss_notice(notice_id: str, request: Request) -> dict:
+        removed = request.app.state.scheduler.dismiss_notice(notice_id)
+        return {"ok": True, "removed": removed}
+
     @app.post("/api/videos/{video_id}/upload")
     async def upload_now(video_id: int, request: Request) -> JSONResponse:
         _require_status(request.app.state.db, video_id, {"queued"})
@@ -569,6 +574,7 @@ def _summary(request: Request) -> dict:
         "active_video": scheduler.active_video,
         "last_error": scheduler.last_error or "",
         "blocked_channels": sorted(scheduler.blocked_channels),
+        "limit_notices": scheduler.notice_payload(),
         "board": scheduler.schedule_board(),
         "notices": [
             {

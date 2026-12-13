@@ -26,6 +26,7 @@ from core.queue_scanner import (
 from uploaders.base import (
     BaseUploader,
     ContentBlockedError,
+    DailyLimitReachedError,
     SessionExpiredError,
     UploadStepError,
     clear_profile_locks,
@@ -57,6 +58,9 @@ _DESKTOP_CHROME_UA = (
     "(KHTML, like Gecko) Chrome/136.0.0.0 Safari/537.36"
 )
 _FILE_INPUT = "ytcp-uploads-file-picker input[type='file'], input[type='file']"
+_LIMIT_RE = re.compile(r"daily upload limit reached|batas upload harian tercapai", re.I)
+_TITLE_BOX = "ytcp-uploads-dialog #title-textarea #textbox"
+_DESCRIPTION_BOX = "ytcp-uploads-dialog #description-textarea #textbox"
 
 
 class YouTubeShortsUploader(BaseUploader):
@@ -109,14 +113,14 @@ class YouTubeShortsUploader(BaseUploader):
             await _apply_portable_session(context, profile_dir)
             page = context.pages[0] if context.pages else await context.new_page()
             for extra in list(context.pages)[1:]:
-                await extra.close()
+                await _safe_close(extra, "page")
             try:
                 step = "open-studio"
                 upload_url = brand_upload_url(profile_dir)
                 logger.info("Opening Brand Channel upload page {}", upload_url)
                 await self._open_studio_page(page, upload_url)
                 await self._wait_studio_ready(page)
-                self._raise_if_login(page, channel)
+                await self._raise_if_login(page, channel)
                 await self._dismiss_studio_overlays(page)
 
                 step = "open-upload"
@@ -151,6 +155,8 @@ class YouTubeShortsUploader(BaseUploader):
                 url = await self._verify_not_draft(page, profile_dir, metadata["title"], video_id)
                 logger.info("YouTube URL for {}: {}", path.name, url)
                 return url
+            except DailyLimitReachedError:
+                raise
             except ContentBlockedError:
                 await self._screenshot(page, channel.id, step)
                 raise
@@ -164,8 +170,11 @@ class YouTubeShortsUploader(BaseUploader):
                 await self._screenshot(page, channel.id, step)
                 raise UploadStepError(step, str(exc)) from exc
             finally:
-                await persist_storage_state(context, page, profile_dir)
-                await context.close()
+                try:
+                    await persist_storage_state(context, page, profile_dir)
+                except Exception as exc:
+                    logger.debug("Ignored storage persist error: {}", exc)
+                await _safe_close(context, "context")
                 gc.collect()
 
     def _check_inputs(self, path: Path, channel: ChannelConfig, profile_dir: Path) -> None:
@@ -208,15 +217,21 @@ class YouTubeShortsUploader(BaseUploader):
             merged["privacy"] = "public"
         return merged
 
-    def _raise_if_login(self, page, channel: ChannelConfig) -> None:
-        host = urlparse(page.url).netloc
-        if host.endswith("accounts.google.com") or "ServiceLogin" in page.url:
-            raise SessionExpiredError(
-                f"YouTube session expired for channel {channel.id}. "
-                f"On Windows run `python scripts/login_profile.py --channel {channel.id}`, "
-                f"then copy profiles/{channel.id}, including storage_state.json, to the Pi. "
-                f"The scheduler will keep running."
-            )
+    async def _raise_if_login(self, page, channel: ChannelConfig) -> None:
+        if not _looks_like_login(page):
+            return
+        logger.info("Studio is still redirecting for {}; waiting before treating the session as expired", channel.id)
+        for _ in range(6):
+            await page.wait_for_timeout(1000)
+            if not _looks_like_login(page):
+                logger.info("Studio redirect finished for {}", channel.id)
+                return
+        raise SessionExpiredError(
+            f"YouTube session expired for channel {channel.id}. "
+            f"On Windows run `python scripts/login_profile.py --channel {channel.id}`, "
+            f"then copy profiles/{channel.id}, including storage_state.json, to the Pi. "
+            f"The scheduler will keep running."
+        )
 
     async def _open_studio_page(self, page, upload_url: str) -> None:
         await page.goto(upload_url, wait_until="domcontentloaded", timeout=90_000)
@@ -400,7 +415,10 @@ class YouTubeShortsUploader(BaseUploader):
         try:
             await file_input.wait_for(state="attached", timeout=10_000)
             await file_input.set_input_files(str(video_path))
+            await _check_upload_blockers(page)
             return
+        except DailyLimitReachedError:
+            raise
         except Exception as exc:
             logger.warning("Hidden file input was not attached ({}); opening Select files", exc)
         button = page.locator("#select-files-button").first
@@ -412,28 +430,50 @@ class YouTubeShortsUploader(BaseUploader):
             async with page.expect_file_chooser(timeout=15_000) as fc_info:
                 await button.click(timeout=5_000)
             await (await fc_info.value).set_files(str(video_path))
+            await _check_upload_blockers(page)
+        except DailyLimitReachedError:
+            raise
         except Exception as exc:
             raise UploadStepError("choose-file", f"Could not attach the video file: {exc}") from exc
 
     async def _fill_metadata(self, page, metadata: dict) -> None:
+        await _check_upload_blockers(page)
         await _clear_all_scrims(page)
         await _assert_upload_dialog_open(page, "metadata")
-        title = page.locator("#title-textarea #textbox").first
-        await title.wait_for(state="visible", timeout=15_000)
+        title = await self._wait_dialog_field(page, _TITLE_BOX, "Title field did not appear")
         await _replace_text(page, title, metadata["title"])
         await _assert_upload_dialog_open(page, "metadata")
-        description = page.locator("#description-textarea #textbox").first
-        await description.wait_for(state="visible", timeout=15_000)
+        description = await self._wait_dialog_field(page, _DESCRIPTION_BOX, "Description field did not appear")
         await _replace_text(page, description, metadata["description"])
+        await _check_upload_blockers(page)
         await self._set_audience(page, made_for_kids=bool(metadata["made_for_kids"]))
         await self._set_tags(page, metadata["tags"])
+
+    async def _wait_dialog_field(self, page, selector: str, missing: str):
+        """Poll the upload dialog so a daily-limit banner fails in about a second."""
+        box = page.locator(selector).first
+        deadline = time.monotonic() + 20
+        while time.monotonic() < deadline:
+            await _check_upload_blockers(page)
+            try:
+                if await box.count() and await box.is_visible():
+                    return box
+            except DailyLimitReachedError:
+                raise
+            except Exception:
+                pass
+            await page.wait_for_timeout(1200)
+        await _check_upload_blockers(page)
+        raise UploadStepError("metadata", missing)
 
     async def _set_audience(self, page, *, made_for_kids: bool) -> None:
         name = "VIDEO_MADE_FOR_KIDS_MFK" if made_for_kids else "VIDEO_MADE_FOR_KIDS_NOT_MFK"
         radio = page.locator(f"tp-yt-paper-radio-button[name='{name}']").first
         try:
-            await radio.wait_for(state="attached", timeout=30_000)
+            await radio.wait_for(state="attached", timeout=8_000)
             await _safe_click(page, radio, timeout=8_000)
+        except DailyLimitReachedError:
+            raise
         except Exception:
             logger.warning("Audience radio {} was not clickable; trying the label", name)
         if not await _is_checked(radio):
@@ -457,18 +497,35 @@ class YouTubeShortsUploader(BaseUploader):
                 await _safe_click(page, box)
                 await box.fill(tag)
                 await box.press("Enter")
+        except DailyLimitReachedError:
+            raise
         except Exception as exc:
             logger.warning("Could not set optional tags ({}); continuing upload", exc)
 
     async def _advance_to_visibility(self, page) -> None:
-        for _ in range(4):
+        deadline = time.monotonic() + 20
+        while time.monotonic() < deadline:
+            await _check_upload_blockers(page)
             if await self._visibility_visible(page):
                 return
-            button = page.locator("#next-button").first
-            await button.wait_for(state="visible", timeout=30_000)
-            await self._wait_enabled(page, "#next-button")
-            await _safe_click(page, button)
-            await page.wait_for_timeout(800)
+            button = page.locator("ytcp-uploads-dialog #next-button").locator("visible=true").first
+            ready = False
+            try:
+                if await button.count() and await button.is_visible():
+                    ready = bool(await button.evaluate(
+                        """(el) => !el.hasAttribute('hidden')
+                            && el.getAttribute('aria-disabled') !== 'true'
+                            && !el.hasAttribute('disabled')""",
+                        timeout=2_000,
+                    ))
+            except Exception:
+                ready = False
+            if ready:
+                await _safe_click(page, button, timeout=4_000)
+                await page.wait_for_timeout(800)
+                continue
+            await page.wait_for_timeout(1200)
+        await _check_upload_blockers(page)
         if not await self._visibility_visible(page):
             raise UploadStepError("wizard", "Visibility step did not appear")
 
@@ -1244,6 +1301,50 @@ async def _is_upload_main_close(button) -> bool:
         return False
 
 
+def _looks_like_login(page) -> bool:
+    url = page.url or ""
+    host = urlparse(url).netloc
+    return host.endswith("accounts.google.com") or "ServiceLogin" in url
+
+
+async def _check_upload_blockers(page) -> None:
+    """Raise immediately when Studio shows the daily limit or another fatal upload alert."""
+    try:
+        text = await page.evaluate(
+            """() => {
+                const dialog = document.querySelector('ytcp-uploads-dialog');
+                const root = dialog || document.body;
+                return root && root.innerText ? root.innerText.slice(0, 4000) : '';
+            }""",
+            timeout=2_000,
+        )
+    except Exception:
+        text = ""
+    if isinstance(text, str) and _LIMIT_RE.search(text):
+        raise DailyLimitReachedError("Daily upload limit reached")
+    alert = page.locator("ytcp-uploads-dialog .error-short").locator("visible=true").first
+    try:
+        if not await alert.count() or not await alert.is_visible():
+            return
+        message = " ".join((await alert.inner_text(timeout=1_500)).split())
+    except Exception:
+        return
+    if not message:
+        return
+    if _LIMIT_RE.search(message):
+        raise DailyLimitReachedError("Daily upload limit reached")
+    raise UploadStepError("upload", message[:300])
+
+
+async def _safe_close(resource, label: str = "") -> None:
+    if resource is None:
+        return
+    try:
+        await resource.close()
+    except Exception as close_err:
+        logger.debug("Ignored benign close error ({}): {}", label, close_err)
+
+
 def _pointer_intercepted(exc: Exception) -> bool:
     message = str(exc).lower()
     return "intercepts pointer events" in message or "dialog-scrim" in message or "iron-overlay-backdrop" in message
@@ -1429,6 +1530,7 @@ async def _neutralize_upload_scrim(page) -> None:
 
 async def _safe_click(page, locator, timeout: int = 8_000) -> None:
     """Click after clearing overlays. A stuck upload scrim is ignored, then force-clicked."""
+    await _check_upload_blockers(page)
     await _clear_all_scrims(page)
     try:
         await locator.scroll_into_view_if_needed(timeout=2_000)
@@ -1463,6 +1565,7 @@ async def _is_checked(radio) -> bool:
 
 
 async def _replace_text(page, locator, text: str) -> None:
+    await _check_upload_blockers(page)
     await _assert_upload_dialog_open(page, "metadata")
     await _clear_all_scrims(page)
     await _assert_upload_dialog_open(page, "metadata")

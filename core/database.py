@@ -600,6 +600,24 @@ class Database:
             self.conn.commit()
             return cur.rowcount == 1
 
+    def requeue_video_on_limit(self, video_id: int) -> bool:
+        """Return an in-progress upload to stock without counting it as a failure."""
+        with self._lock:
+            cur = self.conn.execute(
+                """
+                UPDATE videos
+                SET status='queued',
+                    publish_at=NULL,
+                    slot_claim=NULL,
+                    error_message=NULL,
+                    updated_at=?
+                WHERE id=? AND status='uploading'
+                """,
+                (_stamp(), video_id),
+            )
+            self.conn.commit()
+            return cur.rowcount == 1
+
     def set_publish_at(self, video_id: int, publish_at: str | None) -> None:
         with self._lock:
             self.conn.execute(
