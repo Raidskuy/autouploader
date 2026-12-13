@@ -8,6 +8,7 @@ import os
 import re
 import shutil
 import subprocess
+import threading
 import uuid
 from contextlib import asynccontextmanager
 from dataclasses import asdict
@@ -38,6 +39,7 @@ from core.scheduler import UploaderScheduler, day_bounds
 from core.security import IpAllowList, IpWhitelistMiddleware, parse_ip
 
 TEMPLATES = Path(__file__).resolve().parent / "templates"
+_THUMB_LOCK = threading.Lock()
 _templates = Environment(
     loader=FileSystemLoader(TEMPLATES),
     autoescape=select_autoescape(["html"]),
@@ -383,7 +385,7 @@ def create_app() -> FastAPI:
                 raise IngestRejected(400, "tags must be a JSON array of strings") from exc
             if not isinstance(parsed_tags, list) or any(not isinstance(item, str) for item in parsed_tags):
                 raise IngestRejected(400, "tags must be a JSON array of strings")
-            return scanner.ingest_path(
+            registered = scanner.ingest_path(
                 channel_id=parsed.fields.get("channel_id", ""),
                 source=partial,
                 original_name=parsed.filename,
@@ -394,6 +396,10 @@ def create_app() -> FastAPI:
                 size=parsed.written,
                 budget=budget,
             )
+            stored = request.app.state.settings.queue_dir / registered["channel_id"] / registered["filename"]
+            if stored.is_file():
+                await asyncio.to_thread(_ensure_thumb, request.app.state.settings, int(registered["id"]), stored)
+            return registered
         except IngestRejected as exc:
             raise HTTPException(exc.status_code, exc.detail) from exc
         finally:
@@ -589,27 +595,35 @@ def _ensure_thumb(settings: Settings, video_id: int, source: Path) -> Path | Non
     ffmpeg = shutil.which("ffmpeg")
     if not ffmpeg:
         return None
-    try:
-        subprocess.run(
-            [
-                ffmpeg,
-                "-y",
-                "-ss",
-                "0.5",
-                "-i",
-                str(source),
-                "-frames:v",
-                "1",
-                "-vf",
-                "scale=480:-2",
-                str(target),
-            ],
-            capture_output=True,
-            timeout=40,
-            check=False,
-        )
-    except (OSError, subprocess.TimeoutExpired):
-        return None
+    with _THUMB_LOCK:
+        try:
+            if target.is_file() and target.stat().st_mtime >= source.stat().st_mtime:
+                return target
+        except OSError:
+            pass
+        try:
+            subprocess.run(
+                [
+                    ffmpeg,
+                    "-y",
+                    "-threads",
+                    "1",
+                    "-ss",
+                    "0.5",
+                    "-i",
+                    str(source),
+                    "-frames:v",
+                    "1",
+                    "-vf",
+                    "scale=480:-2",
+                    str(target),
+                ],
+                capture_output=True,
+                timeout=40,
+                check=False,
+            )
+        except (OSError, subprocess.TimeoutExpired):
+            return None
     return target if target.is_file() else None
 
 
