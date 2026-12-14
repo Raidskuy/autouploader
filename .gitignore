@@ -18,6 +18,8 @@ queue/*
 !queue/.gitkeep
 profiles/*
 !profiles/.gitkeep
+profiles/*/youtube_token.json
+config/client_secret.json
 logs/*
 !logs/.gitkeep
 
@@ -27,3 +29,7 @@ logs/*
 
 .idea/
 .vscode/
+
+config/*client_secret*.json
+
+profiles/*/storage_state.json

@@ -63,6 +63,26 @@ _TITLE_BOX = "ytcp-uploads-dialog #title-textarea #textbox"
 _DESCRIPTION_BOX = "ytcp-uploads-dialog #description-textarea #textbox"
 
 
+async def prepare_upload_metadata(path: Path, video: dict, channel: ChannelConfig) -> dict:
+    """Build the title, description, tags, and privacy shared by Studio and the Data API."""
+    _state, sidecar = await read_sidecar(path.with_suffix(".json"))
+    merged = coerce_metadata(sidecar, filename=video["filename"], channel=channel)
+    merged["title"] = (
+        _clean_stem(str(video.get("title") or merged["title"] or path.name)) or merged["title"]
+    )[:100]
+    description = str(video.get("description") or merged["description"] or "").strip()
+    merged["description"] = align_description(description, merged["title"], channel, merged["tags"])
+    merged["privacy"] = video.get("privacy") or merged["privacy"]
+    tags = parse_tags(video.get("tags_json"))
+    bare = [item.lstrip("#").strip() for item in tags if item.strip()]
+    if bare and [item.lower() for item in bare] != ["shorts"]:
+        merged["tags"] = bare
+    merged["tags"] = _limit_tags(merged["tags"])
+    if merged["privacy"] not in VISIBILITY:
+        merged["privacy"] = "public"
+    return merged
+
+
 class YouTubeShortsUploader(BaseUploader):
     platform = "youtube_shorts"
 
@@ -200,22 +220,7 @@ class YouTubeShortsUploader(BaseUploader):
             )
 
     async def _metadata(self, path: Path, video: dict, channel: ChannelConfig) -> dict:
-        _state, sidecar = await read_sidecar(path.with_suffix(".json"))
-        merged = coerce_metadata(sidecar, filename=video["filename"], channel=channel)
-        merged["title"] = (
-            _clean_stem(str(video.get("title") or merged["title"] or path.name)) or merged["title"]
-        )[:100]
-        description = str(video.get("description") or merged["description"] or "").strip()
-        merged["description"] = align_description(description, merged["title"], channel, merged["tags"])
-        merged["privacy"] = video.get("privacy") or merged["privacy"]
-        tags = parse_tags(video.get("tags_json"))
-        bare = [item.lstrip("#").strip() for item in tags if item.strip()]
-        if bare and [item.lower() for item in bare] != ["shorts"]:
-            merged["tags"] = bare
-        merged["tags"] = _limit_tags(merged["tags"])
-        if merged["privacy"] not in VISIBILITY:
-            merged["privacy"] = "public"
-        return merged
+        return await prepare_upload_metadata(path, video, channel)
 
     async def _raise_if_login(self, page, channel: ChannelConfig) -> None:
         """Wait out Google's passive SSO redirect. Pause only for a real sign-in screen."""

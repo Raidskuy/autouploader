@@ -18,6 +18,7 @@ from core.database import Database, VideoBusy, VideoNotFound
 from core.drive_archiver import DriveArchiver
 from core.queue_scanner import QueueScanner
 from uploaders.base import ContentBlockedError, DailyLimitReachedError, SessionExpiredError, UploadStepError
+from uploaders.youtube_api import YouTubeDataApiUploader
 from uploaders.youtube_shorts import YouTubeShortsUploader
 
 
@@ -60,6 +61,19 @@ def day_bounds(moment: datetime) -> tuple[str, str]:
 
 
 PREP_MINUTES = 60
+
+
+def _newest_credential(profile_dir: Path) -> tuple[str, float] | None:
+    newest: tuple[str, float] | None = None
+    for name in ("youtube_token.json", "storage_state.json"):
+        path = profile_dir / name
+        try:
+            mtime = path.stat().st_mtime
+        except OSError:
+            continue
+        if newest is None or mtime > newest[1]:
+            newest = (name, mtime)
+    return newest
 
 
 def _upload_cooldown_seconds() -> int:
@@ -133,6 +147,7 @@ class UploaderScheduler:
         self.scanner = QueueScanner(settings, db)
         self.archiver = DriveArchiver(settings, db)
         self.uploader = YouTubeShortsUploader(settings)
+        self.api_uploader = YouTubeDataApiUploader(settings)
         self.upload_lock = asyncio.Lock()
         self._jobs: asyncio.Queue[dict] = asyncio.Queue()
         self._tick_lock = asyncio.Lock()
@@ -407,7 +422,8 @@ class UploaderScheduler:
             "phase": "uploading",
         }
         try:
-            url = await self.uploader.upload(video, channel, profile)
+            uploader = self.api_uploader if (profile / "youtube_token.json").is_file() else self.uploader
+            url = await uploader.upload(video, channel, profile)
         except DailyLimitReachedError:
             self._skip_daily_limit(video, channel, label)
             return
@@ -676,15 +692,11 @@ class UploaderScheduler:
     def _check_profile_refreshed(self, channel_id: str) -> bool:
         if channel_id not in self.blocked_channels:
             return False
-        path = self.settings.profiles_dir / channel_id / "storage_state.json"
-        try:
-            refreshed = path.stat().st_mtime > self.blocked_at.get(channel_id, 0)
-        except OSError:
-            return False
-        if not refreshed:
+        newest = _newest_credential(self.settings.profiles_dir / channel_id)
+        if newest is None or newest[1] <= self.blocked_at.get(channel_id, 0):
             return False
         self._clear_pause(channel_id)
-        logger.info("Detected refreshed storage_state.json for {} — resuming scheduled uploads", channel_id)
+        logger.info("Detected refreshed {} for {} — resuming scheduled uploads", newest[0], channel_id)
         return True
 
     def refresh_blocked_profiles(self) -> None:
