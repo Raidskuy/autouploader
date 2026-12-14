@@ -4,41 +4,41 @@
       "id": "ichikiwier_id",
       "name": "Ichikiwier ID (Gaming)",
       "enabled": true,
-      "upload_times": ["06:12", "11:37", "16:18"],
+      "upload_times": ["07:12", "12:04", "17:18", "20:53"],
       "default_privacy": "public",
-      "daily_limit": 3
+      "daily_limit": 4
     },
     {
       "id": "ichikiwier_global",
       "name": "Ichikiwier Global (Gaming EN)",
       "enabled": true,
-      "upload_times": ["06:23", "19:08", "00:14"],
+      "upload_times": ["00:17", "04:23", "08:09", "11:34"],
       "default_privacy": "public",
-      "daily_limit": 3
+      "daily_limit": 4
     },
     {
       "id": "ichikiwier_tech",
       "name": "Ichikiwier Tech (Teknologi)",
       "enabled": true,
-      "upload_times": ["06:38", "11:56", "17:12"],
+      "upload_times": ["07:38", "12:27", "17:44", "21:19"],
       "default_privacy": "public",
-      "daily_limit": 3
+      "daily_limit": 4
     },
     {
       "id": "ichikiwier_tech_global",
       "name": "Ichikiwier Tech Global (Teknologi EN)",
       "enabled": true,
-      "upload_times": ["08:52", "20:27", "02:03"],
+      "upload_times": ["01:29", "05:36", "09:24", "12:41"],
       "default_privacy": "public",
-      "daily_limit": 3
+      "daily_limit": 4
     },
     {
       "id": "ichikiwier_sport",
       "name": "Ichikiwier Sport (Olahraga)",
       "enabled": true,
-      "upload_times": ["07:04", "12:14", "18:07"],
+      "upload_times": ["07:55", "12:49", "18:06", "21:42"],
       "default_privacy": "public",
-      "daily_limit": 3
+      "daily_limit": 4
     },
     {
       "id": "ichikiwier_sports_en",
@@ -52,33 +52,33 @@
       "id": "ichikiwier_viral",
       "name": "Ichikiwier Viral (Viral Content)",
       "enabled": true,
-      "upload_times": ["07:51", "12:52", "20:36"],
+      "upload_times": ["08:46", "13:39", "18:57", "22:31"],
       "default_privacy": "public",
-      "daily_limit": 3
+      "daily_limit": 4
     },
     {
       "id": "ichikiwier_universe",
       "name": "Ichikiwier Universe (Viral Content EN)",
       "enabled": true,
-      "upload_times": ["07:16", "19:39", "00:49"],
+      "upload_times": ["00:41", "04:48", "08:37", "11:52"],
       "default_privacy": "public",
-      "daily_limit": 3
+      "daily_limit": 4
     },
     {
       "id": "ichikiwier_bijaksana",
       "name": "Ichikiwier Bijaksana (Podcast)",
       "enabled": true,
-      "upload_times": ["07:29", "12:33", "19:24"],
+      "upload_times": ["08:22", "13:11", "18:33", "22:07"],
       "default_privacy": "public",
-      "daily_limit": 3
+      "daily_limit": 4
     },
     {
       "id": "ichikiwier_mind",
       "name": "Ichikiwier Mind (Podcast EN)",
       "enabled": true,
-      "upload_times": ["08:05", "20:04", "01:26"],
+      "upload_times": ["01:08", "05:14", "09:03", "12:16"],
       "default_privacy": "public",
-      "daily_limit": 3
+      "daily_limit": 4
     }
   ]
 }
