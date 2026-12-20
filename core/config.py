@@ -18,6 +18,7 @@ from loguru import logger
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 CHANNEL_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$")
 TIME_RE = re.compile(r"^([01]\d|2[0-3]):[0-5]\d$")
+WEEKDAYS = ("mon", "tue", "wed", "thu", "fri", "sat", "sun")
 CHANNEL_LABELS = {
     "ichikiwier_id": "Gaming ID",
     "ichikiwier_global": "Gaming Global",
@@ -95,21 +96,24 @@ class ChannelConfig:
     platform: str = "youtube_shorts"
     enabled: bool = True
     upload_times: list[str] = field(default_factory=list)
+    upload_schedule: dict[str, list[str]] = field(default_factory=dict)
     max_daily_uploads: int = 3
     default_privacy: str = "public"
     default_tags: list[str] = field(default_factory=list)
     gdrive_folder: str = ""
     language: str = ""
 
+    def times_on(self, moment: datetime) -> list[str]:
+        """Upload clock times for the weekday of `moment`. The same weekday repeats every week."""
+        schedule = self.upload_schedule or {}
+        if not schedule:
+            return list(self.upload_times)
+        day = WEEKDAYS[moment.weekday()]
+        return list(schedule.get(day) or self.upload_times)
+
     def normalized(self) -> ChannelConfig:
-        times: list[str] = []
-        for item in self.upload_times or []:
-            text = item.strip()
-            if not TIME_RE.fullmatch(text):
-                raise ValueError(f"Invalid upload time for {self.id}: {item}")
-            if text not in times:
-                times.append(text)
-        times.sort()
+        schedule = _clean_schedule(self.id, self.upload_schedule)
+        times = _clean_times(self.id, schedule.get("mon", self.upload_times))
         privacy = (self.default_privacy or "public").strip().lower()
         if privacy not in PRIVACY_VALUES:
             raise ValueError(f"Invalid privacy for {self.id}: {self.default_privacy}")
@@ -136,12 +140,39 @@ class ChannelConfig:
             platform=platform,
             enabled=bool(self.enabled),
             upload_times=times,
+            upload_schedule=schedule,
             max_daily_uploads=max(0, min(int(self.max_daily_uploads), 100)),
             default_privacy=privacy,
             default_tags=tags[:30],
             gdrive_folder=folder,
             language=language,
         )
+
+
+def _clean_times(channel_id: str, times: list[str] | None) -> list[str]:
+    cleaned: list[str] = []
+    for item in times or []:
+        text = str(item).strip()
+        if not TIME_RE.fullmatch(text):
+            raise ValueError(f"Invalid upload time for {channel_id}: {item}")
+        if text not in cleaned:
+            cleaned.append(text)
+    cleaned.sort()
+    return cleaned
+
+
+def _clean_schedule(channel_id: str, schedule: dict[str, list[str]] | None) -> dict[str, list[str]]:
+    if not schedule:
+        return {}
+    if not isinstance(schedule, dict):
+        raise ValueError(f"Channel {channel_id} upload_schedule must be an object")
+    unknown = [key for key in schedule if key not in WEEKDAYS]
+    if unknown:
+        raise ValueError(f"Channel {channel_id} has unknown schedule days: {', '.join(unknown)}")
+    missing = [day for day in WEEKDAYS if day not in schedule]
+    if missing:
+        raise ValueError(f"Channel {channel_id} schedule is missing: {', '.join(missing)}")
+    return {day: _clean_times(channel_id, schedule.get(day)) for day in WEEKDAYS}
 
 
 def _clean_gdrive_folder(value: str) -> str:

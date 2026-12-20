@@ -13,7 +13,7 @@ from apscheduler.schedulers.asyncio import AsyncIOScheduler
 from loguru import logger
 
 from core.automation import automation_enabled
-from core.config import Settings, channel_label, is_inside
+from core.config import ChannelConfig, Settings, channel_label, is_inside
 from core.database import Database, VideoBusy, VideoNotFound
 from core.drive_archiver import DriveArchiver
 from core.queue_scanner import QueueScanner
@@ -107,16 +107,32 @@ def publish_moment(moment: datetime, slot: str) -> datetime:
     return target
 
 
-def board_occurrences(moment: datetime, upload_times: list[str]) -> list[datetime]:
+def due_publish_times(channel: ChannelConfig, moment: datetime, prep_minutes: int = PREP_MINUTES) -> list[datetime]:
+    """Publish times whose prep hour is open, using that calendar day's weekday schedule."""
+    start = moment.replace(hour=0, minute=0, second=0, microsecond=0)
+    found: list[datetime] = []
+    for offset in (0, 1):
+        day = start + timedelta(days=offset)
+        for slot in channel.times_on(day):
+            hour, minute = slot.split(":")
+            publish = day.replace(hour=int(hour), minute=int(minute), second=0, microsecond=0)
+            prep = publish - timedelta(minutes=prep_minutes)
+            if prep <= moment < publish:
+                found.append(publish)
+    found.sort()
+    return found
+
+
+def board_occurrences(moment: datetime, channel: ChannelConfig, prep_minutes: int = PREP_MINUTES) -> list[datetime]:
     """Today's publish times, plus tomorrow's slot when its prep hour has already started."""
     start = moment.replace(hour=0, minute=0, second=0, microsecond=0)
     found: list[datetime] = []
     for offset in (0, 1):
         day = start + timedelta(days=offset)
-        for slot in upload_times:
+        for slot in channel.times_on(day):
             hour, minute = slot.split(":")
             publish = day.replace(hour=int(hour), minute=int(minute), second=0, microsecond=0)
-            prep = publish - timedelta(minutes=PREP_MINUTES)
+            prep = publish - timedelta(minutes=prep_minutes)
             if offset == 0 or prep <= moment < publish:
                 found.append(publish)
     found.sort()
@@ -612,12 +628,9 @@ class UploaderScheduler:
             done = self.db.count_uploaded_between(start, end, channel.id)
             if done >= channel.max_daily_uploads:
                 continue
-            open_slots = [slot for slot in channel.upload_times if in_prep_window(slot, now)]
-            open_slots.sort(key=lambda slot: publish_moment(now, slot))
             zone = ZoneInfo(self.settings.timezone)
             noted_deferral = False
-            for slot in open_slots:
-                publish_at = publish_moment(now, slot)
+            for publish_at in due_publish_times(channel, now):
                 publish = publish_at.isoformat(timespec="seconds")
                 if (channel.id, publish) in self.skipped_slots:
                     logger.debug("Skipping {} at {}: daily upload limit already reached", channel.id, publish)
@@ -654,7 +667,7 @@ class UploaderScheduler:
             upcoming = None
             upcoming_day = None
             claimed_next = False
-            for publish in board_occurrences(now, channel.upload_times):
+            for publish in board_occurrences(now, channel):
                 stamp = publish.isoformat(timespec="seconds")
                 assigned = self.db.video_for_publish(channel.id, stamp)
                 if (channel.id, stamp) in self.skipped_slots and assigned is None:

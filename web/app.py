@@ -28,6 +28,7 @@ from core.automation import automation_enabled, set_automation_enabled
 from core.config import (
     CHANNEL_ID_RE,
     TIME_RE,
+    WEEKDAYS,
     ChannelConfig,
     Settings,
     channel_label,
@@ -66,6 +67,7 @@ class ChannelIn(BaseModel):
     platform: str = "youtube_shorts"
     enabled: bool = True
     upload_times: list[str] = Field(default_factory=list)
+    upload_schedule: dict[str, list[str]] | None = None
     max_daily_uploads: int = Field(default=3, ge=0, le=100)
     default_privacy: str = "public"
     default_tags: list[str] = Field(default_factory=list)
@@ -96,6 +98,32 @@ class ChannelIn(BaseModel):
             if text not in cleaned:
                 cleaned.append(text)
         cleaned.sort()
+        return cleaned
+
+    @field_validator("upload_schedule")
+    @classmethod
+    def valid_schedule(cls, value: dict[str, list[str]] | None) -> dict[str, list[str]] | None:
+        if value is None:
+            return None
+        if not value:
+            return {}
+        unknown = [key for key in value if key not in WEEKDAYS]
+        if unknown:
+            raise ValueError("schedule days must be mon, tue, wed, thu, fri, sat, or sun")
+        missing = [day for day in WEEKDAYS if day not in value]
+        if missing:
+            raise ValueError("weekly schedule must include every day")
+        cleaned: dict[str, list[str]] = {}
+        for day in WEEKDAYS:
+            times: list[str] = []
+            for item in value.get(day) or []:
+                text = str(item).strip()
+                if not TIME_RE.fullmatch(text):
+                    raise ValueError(f"invalid time {item}")
+                if text not in times:
+                    times.append(text)
+            times.sort()
+            cleaned[day] = times
         return cleaned
 
     @field_validator("default_privacy")
@@ -505,7 +533,14 @@ def create_app() -> FastAPI:
     @app.post("/api/channels")
     async def save_channels(payload: ChannelsPayload, request: Request) -> dict:
         settings: Settings = request.app.state.settings
-        channels = [ChannelConfig(**item.model_dump()) for item in payload.channels]
+        existing = {channel.id: channel for channel in settings.load_channels()}
+        channels = []
+        for item in payload.channels:
+            data = item.model_dump()
+            if data.get("upload_schedule") is None:
+                previous = existing.get(item.id)
+                data["upload_schedule"] = previous.upload_schedule if previous else {}
+            channels.append(ChannelConfig(**data))
         try:
             saved = settings.save_channels(channels)
         except ValueError as exc:

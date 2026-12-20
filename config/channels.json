@@ -4,7 +4,16 @@
       "id": "ichikiwier_id",
       "name": "Ichikiwier ID (Gaming)",
       "enabled": true,
-      "upload_times": ["07:12", "12:04", "17:18", "20:53"],
+      "upload_times": ["11:18", "14:12", "17:04", "19:38"],
+      "upload_schedule": {
+        "mon": ["11:18", "14:12", "17:04", "19:38"],
+        "tue": ["11:18", "14:12", "17:04", "19:38"],
+        "wed": ["11:18", "14:12", "17:04", "19:38"],
+        "thu": ["11:18", "14:12", "17:04", "19:38"],
+        "fri": ["11:18", "14:12", "17:04", "20:32"],
+        "sat": ["08:21", "12:14", "16:19", "20:28"],
+        "sun": ["08:21", "12:14", "16:19", "19:28"]
+      },
       "default_privacy": "public",
       "daily_limit": 4
     },
@@ -12,7 +21,7 @@
       "id": "ichikiwier_global",
       "name": "Ichikiwier Global (Gaming EN)",
       "enabled": true,
-      "upload_times": ["00:17", "04:23", "08:09", "11:34"],
+      "upload_times": ["00:12", "03:26", "06:19", "09:11"],
       "default_privacy": "public",
       "daily_limit": 4
     },
@@ -20,7 +29,7 @@
       "id": "ichikiwier_tech",
       "name": "Ichikiwier Tech (Teknologi)",
       "enabled": true,
-      "upload_times": ["07:38", "12:27", "17:44", "21:19"],
+      "upload_times": ["10:46", "13:48", "16:43", "21:08"],
       "default_privacy": "public",
       "daily_limit": 4
     },
@@ -28,7 +37,7 @@
       "id": "ichikiwier_tech_global",
       "name": "Ichikiwier Tech Global (Teknologi EN)",
       "enabled": true,
-      "upload_times": ["01:29", "05:36", "09:24", "12:41"],
+      "upload_times": ["02:51", "05:41", "08:39", "23:48"],
       "default_privacy": "public",
       "daily_limit": 4
     },
@@ -36,7 +45,16 @@
       "id": "ichikiwier_sport",
       "name": "Ichikiwier Sport (Olahraga)",
       "enabled": true,
-      "upload_times": ["07:55", "12:49", "18:06", "21:42"],
+      "upload_times": ["12:06", "15:14", "18:09", "20:17"],
+      "upload_schedule": {
+        "mon": ["12:06", "15:14", "18:09", "20:17"],
+        "tue": ["12:06", "15:14", "18:09", "20:17"],
+        "wed": ["12:06", "15:14", "18:09", "20:17"],
+        "thu": ["12:06", "15:14", "18:09", "20:17"],
+        "fri": ["12:26", "15:14", "17:52", "19:56"],
+        "sat": ["10:18", "13:22", "17:08", "19:44"],
+        "sun": ["10:18", "12:56", "17:24", "20:06"]
+      },
       "default_privacy": "public",
       "daily_limit": 4
     },
@@ -52,7 +70,16 @@
       "id": "ichikiwier_viral",
       "name": "Ichikiwier Viral (Viral Content)",
       "enabled": true,
-      "upload_times": ["08:46", "13:39", "18:57", "22:31"],
+      "upload_times": ["11:37", "14:38", "17:28", "19:58"],
+      "upload_schedule": {
+        "mon": ["11:37", "14:38", "17:28", "19:58"],
+        "tue": ["11:37", "14:38", "17:28", "19:58"],
+        "wed": ["11:37", "14:38", "17:28", "19:58"],
+        "thu": ["11:37", "14:38", "17:28", "19:58"],
+        "fri": ["11:37", "14:38", "17:28", "19:34"],
+        "sat": ["11:24", "14:18", "17:28", "20:04"],
+        "sun": ["11:24", "14:08", "17:04", "19:48"]
+      },
       "default_privacy": "public",
       "daily_limit": 4
     },
@@ -60,7 +87,7 @@
       "id": "ichikiwier_universe",
       "name": "Ichikiwier Universe (Viral Content EN)",
       "enabled": true,
-      "upload_times": ["00:41", "04:48", "08:37", "11:52"],
+      "upload_times": ["02:18", "05:08", "08:04", "23:22"],
       "default_privacy": "public",
       "daily_limit": 4
     },
@@ -68,7 +95,16 @@
       "id": "ichikiwier_bijaksana",
       "name": "Ichikiwier Bijaksana (Podcast)",
       "enabled": true,
-      "upload_times": ["08:22", "13:11", "18:33", "22:07"],
+      "upload_times": ["12:31", "15:38", "18:34", "20:51"],
+      "upload_schedule": {
+        "mon": ["12:31", "15:38", "18:34", "20:51"],
+        "tue": ["12:31", "15:38", "18:34", "20:51"],
+        "wed": ["12:31", "15:38", "18:34", "20:51"],
+        "thu": ["12:31", "15:38", "18:34", "20:51"],
+        "fri": ["12:44", "15:38", "18:34", "21:28"],
+        "sat": ["11:52", "14:52", "17:48", "20:46"],
+        "sun": ["11:52", "14:34", "17:48", "20:46"]
+      },
       "default_privacy": "public",
       "daily_limit": 4
     },
@@ -76,7 +112,7 @@
       "id": "ichikiwier_mind",
       "name": "Ichikiwier Mind (Podcast EN)",
       "enabled": true,
-      "upload_times": ["01:08", "05:14", "09:03", "12:16"],
+      "upload_times": ["00:44", "03:52", "06:47", "09:38"],
       "default_privacy": "public",
       "daily_limit": 4
     }

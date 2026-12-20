@@ -307,7 +307,7 @@
         <button type="button" @click="openAdd()" class="rounded-full bg-zinc-100 px-4 py-2 text-sm font-semibold text-zinc-950">Add New Channel</button>
         <button type="button" @click="save()" :disabled="!dirty || saving" class="rounded-full bg-emerald-400 px-4 py-2 text-sm font-semibold text-zinc-950 disabled:opacity-40">Save Changes</button>
         <button type="button" @click="discard()" :disabled="!dirty" class="rounded-full px-4 py-2 text-sm text-zinc-300 ring-1 ring-white/10 disabled:opacity-40">Discard</button>
-        <p class="text-xs text-zinc-500">Waktu pakai Asia/Jakarta. Slot yang sudah lewat tidak dikejar. Upload terjadwal mulai 1 jam sebelumnya. Upload Now tetap langsung.</p>
+        <p class="text-xs text-zinc-500">Waktu pakai Asia/Jakarta. Channel yang jamnya beda per hari memakai pola yang sama setiap minggu. Slot yang sudah lewat tidak dikejar. Upload terjadwal mulai 1 jam sebelumnya. Upload Now tetap langsung.</p>
       </div>
       <div class="grid gap-4">
         <template x-for="ch in channels" :key="ch.id">
@@ -328,13 +328,31 @@
             </div>
             <div class="mt-4">
               <p class="text-xs uppercase tracking-wide text-zinc-500">Upload times</p>
-              <div class="mt-2 flex flex-wrap items-center gap-2">
-                <template x-for="time in ch.upload_times" :key="ch.id + time">
-                  <button type="button" @click="removeTime(ch, time)" class="rounded-full bg-zinc-800 px-3 py-1 text-xs text-zinc-100 ring-1 ring-white/10" x-text="time + ' ×'"></button>
-                </template>
-                <input type="time" x-model="ch._newTime" class="rounded-lg border border-white/10 bg-zinc-950 px-2 py-1 text-sm">
-                <button type="button" @click="addTime(ch)" class="rounded-lg px-2 py-1 text-xs text-emerald-300 ring-1 ring-emerald-400/40">Add</button>
-              </div>
+              <template x-if="scheduleGroups(ch).length === 0">
+                <div class="mt-2 flex flex-wrap items-center gap-2">
+                  <template x-for="time in ch.upload_times" :key="ch.id + time">
+                    <button type="button" @click="removeTime(ch, time)" class="rounded-full bg-zinc-800 px-3 py-1 text-xs text-zinc-100 ring-1 ring-white/10" x-text="time + ' ×'"></button>
+                  </template>
+                  <input type="time" x-model="ch._newTime" class="rounded-lg border border-white/10 bg-zinc-950 px-2 py-1 text-sm">
+                  <button type="button" @click="addTime(ch)" class="rounded-lg px-2 py-1 text-xs text-emerald-300 ring-1 ring-emerald-400/40">Add</button>
+                </div>
+              </template>
+              <template x-if="scheduleGroups(ch).length">
+                <div class="mt-2 grid gap-3">
+                  <template x-for="group in scheduleGroups(ch)" :key="ch.id + group.id">
+                    <div>
+                      <p class="text-xs text-zinc-400" x-text="group.label"></p>
+                      <div class="mt-1 flex flex-wrap items-center gap-2">
+                        <template x-for="time in group.times" :key="ch.id + group.id + time">
+                          <button type="button" @click="removeTime(ch, time, group)" class="rounded-full bg-zinc-800 px-3 py-1 text-xs text-zinc-100 ring-1 ring-white/10" x-text="time + ' ×'"></button>
+                        </template>
+                        <input type="time" x-model="ch._newTimes[group.id]" class="rounded-lg border border-white/10 bg-zinc-950 px-2 py-1 text-sm">
+                        <button type="button" @click="addTime(ch, group)" class="rounded-lg px-2 py-1 text-xs text-emerald-300 ring-1 ring-emerald-400/40">Add</button>
+                      </div>
+                    </div>
+                  </template>
+                </div>
+              </template>
             </div>
             <div class="mt-4 grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
               <label class="text-xs text-zinc-500">Max daily uploads
@@ -799,6 +817,7 @@
               platform: ch.platform,
               enabled: !!ch.enabled,
               upload_times: ch.upload_times,
+              upload_schedule: hasWeeklySchedule(ch) ? ch.upload_schedule : null,
               max_daily_uploads: Number(ch.max_daily_uploads),
               default_privacy: ch.default_privacy,
               default_tags: (ch._tagsText || '').split(',').map((item) => item.trim()).filter(Boolean),
@@ -862,20 +881,39 @@
           this.channels = this.channels.filter((ch) => ch.id !== id);
           this.dirty = true;
         },
-        addTime(ch) {
-          const value = (ch._newTime || '').trim();
+        scheduleGroups(ch) {
+          return scheduleGroups(ch);
+        },
+        addTime(ch, group) {
+          const value = ((group ? (ch._newTimes[group.id] || '') : ch._newTime) || '').trim();
           if (!/^([01]\d|2[0-3]):[0-5]\d$/.test(value)) {
             this.error = 'Use a 24-hour time, for example 09:00.';
             return;
           }
-          if (!ch.upload_times.includes(value)) ch.upload_times.push(value);
-          ch.upload_times.sort();
-          ch._newTime = '';
+          if (group) {
+            for (const day of group.days) {
+              if (!ch.upload_schedule[day].includes(value)) ch.upload_schedule[day].push(value);
+              ch.upload_schedule[day].sort();
+            }
+            ch.upload_times = (ch.upload_schedule.mon || []).slice();
+            ch._newTimes[group.id] = '';
+          } else {
+            if (!ch.upload_times.includes(value)) ch.upload_times.push(value);
+            ch.upload_times.sort();
+            ch._newTime = '';
+          }
           this.dirty = true;
           this.error = '';
         },
-        removeTime(ch, time) {
-          ch.upload_times = ch.upload_times.filter((item) => item !== time);
+        removeTime(ch, time, group) {
+          if (group) {
+            for (const day of group.days) {
+              ch.upload_schedule[day] = ch.upload_schedule[day].filter((item) => item !== time);
+            }
+            ch.upload_times = (ch.upload_schedule.mon || []).slice();
+          } else {
+            ch.upload_times = ch.upload_times.filter((item) => item !== time);
+          }
           this.dirty = true;
         },
         channelOptions() {
@@ -1089,6 +1127,42 @@
       return { id: '', name: '', platform: 'youtube_shorts', gdrive_folder: 'Shorts_Archive/' };
     }
 
+    const WEEKDAYS = ['mon', 'tue', 'wed', 'thu', 'fri', 'sat', 'sun'];
+
+    function copySchedule(schedule) {
+      if (!schedule || typeof schedule !== 'object') return null;
+      const copied = {};
+      for (const day of WEEKDAYS) {
+        if (!Array.isArray(schedule[day])) return null;
+        copied[day] = schedule[day].slice();
+      }
+      return copied;
+    }
+
+    function hasWeeklySchedule(ch) {
+      return copySchedule(ch.upload_schedule) !== null;
+    }
+
+    function scheduleGroups(ch) {
+      const schedule = copySchedule(ch.upload_schedule);
+      if (!schedule) return [];
+      const same = WEEKDAYS.every((day) => schedule[day].join() === schedule.mon.join());
+      if (same) return [{ id: 'all', label: 'Setiap hari', days: WEEKDAYS.slice(), times: schedule.mon.slice() }];
+      const groups = [];
+      const weekdays = ['mon', 'tue', 'wed', 'thu'];
+      const weekdaysSame = weekdays.every((day) => schedule[day].join() === schedule.mon.join());
+      if (weekdaysSame) {
+        groups.push({ id: 'weekdays', label: 'Sen–Kam', days: weekdays, times: schedule.mon.slice() });
+      } else {
+        const labels = { mon: 'Senin', tue: 'Selasa', wed: 'Rabu', thu: 'Kamis' };
+        for (const day of weekdays) groups.push({ id: day, label: labels[day], days: [day], times: schedule[day].slice() });
+      }
+      groups.push({ id: 'fri', label: 'Jumat', days: ['fri'], times: schedule.fri.slice() });
+      groups.push({ id: 'sat', label: 'Sabtu', days: ['sat'], times: schedule.sat.slice() });
+      groups.push({ id: 'sun', label: 'Minggu', days: ['sun'], times: schedule.sun.slice() });
+      return groups;
+    }
+
     function hydrate(ch) {
       return {
         id: ch.id,
@@ -1096,11 +1170,13 @@
         platform: ch.platform || 'youtube_shorts',
         enabled: !!ch.enabled,
         upload_times: (ch.upload_times || []).slice(),
+        upload_schedule: copySchedule(ch.upload_schedule),
         max_daily_uploads: ch.max_daily_uploads,
         default_privacy: ch.default_privacy || 'public',
         default_tags: (ch.default_tags || []).slice(),
         gdrive_folder: ch.gdrive_folder || '',
         _newTime: '',
+        _newTimes: {},
         _tagsText: (ch.default_tags || []).join(', ')
       };
     }
