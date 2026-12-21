@@ -379,11 +379,13 @@ def create_app() -> FastAPI:
         channel = channel_id.strip() or None
         if channel and not CHANNEL_ID_RE.fullmatch(channel):
             raise HTTPException(400, "invalid channel id")
+        stock_view = view == "queue" and not chosen
         rows = request.app.state.db.list_videos(
             statuses,
             channel_id=channel,
             query=q.strip() or None,
             newest_first=newest,
+            limit=None if stock_view or chosen in _QUEUE_STATUSES else 300,
         )
         zone = ZoneInfo(request.app.state.settings.timezone)
         today = datetime.now(zone).date()

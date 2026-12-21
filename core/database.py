@@ -412,7 +412,7 @@ class Database:
         *,
         channel_id: str | None = None,
         query: str | None = None,
-        limit: int = 300,
+        limit: int | None = 300,
         newest_first: bool = False,
     ) -> list[dict[str, Any]]:
         if not statuses:
@@ -439,8 +439,10 @@ class Database:
             )
         else:
             order = "created_at ASC, id ASC"
-        params.append(max(1, min(limit, 1000)))
-        sql = f"SELECT * FROM videos WHERE {' AND '.join(clauses)} ORDER BY {order} LIMIT ?"
+        sql = f"SELECT * FROM videos WHERE {' AND '.join(clauses)} ORDER BY {order}"
+        if limit is not None:
+            sql += " LIMIT ?"
+            params.append(max(1, int(limit)))
         with self._lock:
             rows = self.conn.execute(sql, params).fetchall()
             return [dict(row) for row in rows]

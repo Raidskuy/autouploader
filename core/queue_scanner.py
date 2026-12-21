@@ -662,7 +662,7 @@ class QueueScanner:
         return coerce_metadata(payload, filename=video_path.name, channel=channel)
 
     def _forget_missing(self) -> None:
-        rows = self.db.list_videos(("queued", "failed"), limit=1000)
+        rows = self.db.list_videos(("queued", "failed"), limit=None)
         for row in rows:
             filepath = row["filepath"]
             if filepath.startswith("archived://"):
